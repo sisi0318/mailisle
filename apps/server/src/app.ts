@@ -11,7 +11,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { accountSchema, accountUpdateSchema, composeSchema, discoverySchema, draftSchema, flagsSchema, INLINE_IMAGE_MIME, listSchema, loginSchema, MAX_ATTACHMENT_BYTES, messageBatchSchema, moveSchema, RAW_PREVIEW_BYTES, sendSchema, type RawMessage, type SyncEvent } from '@mail/shared';
 import { discoverAccount, errorStatus, publicError, UserError, verifyPassword, type MailService } from '@mail/core';
-import { accountOrderSchema, createFolderSchema, globalProxySchema, updateSettingsSchema, oauthStartSchema, oauthProviderSchema, oauthClientUpdateSchema, oauthCallbackSchema } from '@mail/shared';
+import { accountOrderSchema, agentlyCompleteSchema, agentlyStartSchema, createFolderSchema, globalProxySchema, updateSettingsSchema, oauthStartSchema, oauthProviderSchema, oauthClientUpdateSchema, oauthCallbackSchema } from '@mail/shared';
 import { createAccessPolicy } from './access';
 import { SESSION_SECONDS, WebSessions } from './sessions';
 import { clientKey, LoginLimiter } from './login-limit';
@@ -76,6 +76,7 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
   app.post('/api/logout', c => {
     const token = getCookie(c, 'mail_session');
     service.oauthFlow.cancelOwner(token ?? '');
+    service.agentlyFlow.cancelOwner(token ?? '');
     sessions.revoke(token);
     sessionEvents.emit('logout', token);
     deleteCookie(c, 'mail_session', { path: '/', secure: c.get('secureCookie'), httpOnly: true, sameSite: 'Strict' });
@@ -133,6 +134,22 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
     (config, id) => service.saveOAuthAccount(config, id))));
   app.delete('/api/oauth/sessions/:id', c => {
     service.oauthFlow.cancel(c.req.param('id'), getCookie(c, 'mail_session')!);
+    return c.json({ ok: true });
+  });
+  app.post('/api/agently/start', async c => {
+    const parsed = agentlyStartSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0].message }, 400);
+    return c.json(await service.agentlyFlow.start(getCookie(c, 'mail_session')!, parsed.data), 201);
+  });
+  app.get('/api/agently/sessions/:id', async c => c.json(await service.agentlyFlow.status(c.req.param('id'), getCookie(c, 'mail_session')!)));
+  app.post('/api/agently/sessions/:id/complete', async c => {
+    const parsed = agentlyCompleteSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: '参数不正确' }, 400);
+    return c.json(await service.agentlyFlow.finish(c.req.param('id'), getCookie(c, 'mail_session')!, parsed.data,
+      (config, id) => service.saveAgentlyAccount(config, id)));
+  });
+  app.delete('/api/agently/sessions/:id', c => {
+    service.agentlyFlow.cancel(c.req.param('id'), getCookie(c, 'mail_session')!);
     return c.json({ ok: true });
   });
   app.get('/api/accounts/:id', c => {

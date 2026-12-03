@@ -93,6 +93,34 @@ export type OAuthClientSettings = Record<OAuthProvider, { presetAvailable: boole
 export type OAuthProgress = { id: string; status: 'waiting' | 'exchanging' | 'ready' | 'saving' | 'complete' | 'error'; expiresAt: number; error?: string; accountId?: string };
 export type OAuthStarted = OAuthProgress & { authorizationUrl: string; redirectUri: string };
 
+export const agentlyStartSchema = z.object({
+  accountId: z.uuid().optional(),
+  name: z.string().trim().max(100).optional(),
+  receiveEnabled: z.boolean().default(true),
+  sendEnabled: z.boolean().default(true),
+  proxyMode: z.enum(['global', 'custom', 'direct']).optional(),
+  proxy: z.union([proxyAddressSchema, z.literal('')]).optional(),
+}).superRefine((input, ctx) => {
+  if (!input.receiveEnabled && !input.sendEnabled) ctx.addIssue({ code: 'custom', path: ['receiveEnabled'], message: '请至少开启收信或发信' });
+});
+export const agentlyCompleteSchema = z.object({
+  aliasId: z.string().trim().min(1).max(200).optional(),
+  name: z.string().trim().max(100).optional(),
+});
+export type AgentlyStart = z.infer<typeof agentlyStartSchema>;
+export type AgentlyComplete = z.infer<typeof agentlyCompleteSchema>;
+export type AgentlyAlias = { aliasId: string; email: string; name: string; isPrimary: boolean };
+export type AgentlyProgress = {
+  id: string;
+  status: 'waiting' | 'ready' | 'saving' | 'complete' | 'error';
+  expiresAt: number;
+  authorizationUrl: string;
+  inputCode?: string;
+  aliases?: AgentlyAlias[];
+  error?: string;
+  accountId?: string;
+};
+
 export const loginSchema = z.object({ password: z.string().min(12, '密码至少 12 个字符').max(1024) });
 export const flagsSchema = z.object({ seen: z.boolean().optional(), starred: z.boolean().optional() });
 export const moveSchema = z.object({ folderId: z.string().min(1), sourceFolderId: z.string().min(1).optional() });
@@ -155,9 +183,11 @@ export type AccountInput = z.infer<typeof accountSchema>;
 export type AccountUpdate = z.infer<typeof accountUpdateSchema>;
 export type AccountVerification = Record<'imap' | 'smtp', { status: 'success' | 'error' | 'disabled'; error?: string }>;
 export type AccountSettings = Omit<AccountInput, 'imap' | 'smtp' | 'proxy'> & {
+  protocol?: 'imap' | 'agently';
   imap: Omit<AccountInput['imap'], 'password'>; smtp: Omit<AccountInput['smtp'], 'password'>; proxyDisplay?: string;
   globalProxyDisplay?: string;
   oauth?: { provider: OAuthProvider; client: OAuthClientInfo };
+  agently?: { aliasId: string };
 };
 export type SendInput = z.infer<typeof sendSchema>;
 export type DraftInput = z.infer<typeof draftSchema>;

@@ -62,6 +62,7 @@ export function Composer({ accounts, draft, accountId, fresh = false, minimized 
   const [to, setTo] = useState(draft?.to ?? '');
   const [cc, setCc] = useState(draft?.cc ?? '');
   const [bcc, setBcc] = useState(draft?.bcc ?? '');
+  const pendingRecipients = useRef({ to: '', cc: '', bcc: '' });
   const [subject, setSubject] = useState(draft?.subject ?? '');
   const [showCopies, setShowCopies] = useState(!!(draft?.cc || draft?.bcc));
   const [plainMode, setPlainMode] = useState(false);
@@ -288,11 +289,12 @@ export function Composer({ accounts, draft, accountId, fresh = false, minimized 
     const text = plainMode ? plainText : (editor?.getText({ blockSeparator: '\n\n' }) ?? '');
     const currentInlineIds = plainMode ? [] : extractEditorInlineUploadIds(html ?? '');
     const attachmentIds = [...new Set([...visibleAttachments.map(file => file.id), ...currentInlineIds])];
+    const mergeAddr = (committed: string, pending: string) => [committed.trim(), pending.trim()].filter(Boolean).join(', ');
     return draftSchema.safeParse({
       accountId: senderId,
-      to,
-      cc,
-      bcc,
+      to: mergeAddr(to, pendingRecipients.current.to),
+      cc: mergeAddr(cc, pendingRecipients.current.cc),
+      bcc: mergeAddr(bcc, pendingRecipients.current.bcc),
       subject,
       text,
       html,
@@ -502,6 +504,7 @@ export function Composer({ accounts, draft, accountId, fresh = false, minimized 
                     autoFocus={!draft || !draft.to.trim()}
                     placeholder="输入邮箱后回车，支持多地址粘贴"
                     onChange={next => { setTo(next); markChanged(); }}
+                    onPendingChange={text => { pendingRecipients.current.to = text; if (text.trim()) markChanged(); }}
                   />
                   {!showCopies && (
                     <button type="button" className="link-button composer-cc-toggle" onClick={() => setShowCopies(true)}>
@@ -522,6 +525,7 @@ export function Composer({ accounts, draft, accountId, fresh = false, minimized 
                       disabled={locked}
                       placeholder="抄送地址"
                       onChange={next => { setCc(next); markChanged(); }}
+                      onPendingChange={text => { pendingRecipients.current.cc = text; if (text.trim()) markChanged(); }}
                     />
                   </div>
                 </div>
@@ -535,6 +539,7 @@ export function Composer({ accounts, draft, accountId, fresh = false, minimized 
                       disabled={locked}
                       placeholder="密送地址（不会显示给其他收件人）"
                       onChange={next => { setBcc(next); markChanged(); }}
+                      onPendingChange={text => { pendingRecipients.current.bcc = text; if (text.trim()) markChanged(); }}
                     />
                   </div>
                 </div>

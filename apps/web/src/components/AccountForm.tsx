@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { accountSchema, accountUpdateSchema, detectProvider, providerPresets, type AccountInput, type AccountSettings, type AccountUpdate, type AccountVerification, type AutoConfig } from '@mail/shared';
+import { accountSchema, accountUpdateSchema, agentlyStartSchema, detectProvider, providerPresets, type AccountInput, type AccountSettings, type AccountUpdate, type AccountVerification, type AgentlyProgress, type AgentlyStart, type AutoConfig } from '@mail/shared';
 import { api, json } from '../api';
 import { describeIssues } from '../format';
 import { Button, Modal } from './ui';
 import { oauthStartSchema, type OAuthStarted, type OAuthStart, type OAuthClientSettings, type GlobalProxySettings, type ProxyMode } from '@mail/shared';
 import { OAuthAuthorization, OAuthClientFields } from './OAuth';
+import { AgentlyAuthorization } from './AgentlyAuth';
 
 const labels = {
   receiveEnabled: '邮箱用途', sendEnabled: '邮箱用途',
@@ -26,7 +27,7 @@ function AccountEditor({ accountId, settings, onClose, onSaved }: { accountId?: 
   const query = useQueryClient();
   const [error, setError] = useState('');
   const [email, setEmail] = useState(settings?.email ?? '');
-  const [providerId, setProviderId] = useState(settings ? 'custom' : 'auto');
+  const [providerId, setProviderId] = useState(settings?.protocol === 'agently' ? 'agently' : settings ? 'custom' : 'auto');
   const [serversOpen, setServersOpen] = useState<boolean | null>(settings ? false : null);
   const [discovered, setDiscovered] = useState<AutoConfig | null>(null);
   const [discoveryVersion, setDiscoveryVersion] = useState(0);
@@ -37,24 +38,29 @@ function AccountEditor({ accountId, settings, onClose, onSaved }: { accountId?: 
   const [authMode, setAuthMode] = useState(settings?.oauth ? 'oauth' : settings ? 'password' : 'auto');
   const [clientSource, setClientSource] = useState(settings?.oauth ? 'saved' : 'automatic');
   const [authorization, setAuthorization] = useState<OAuthStarted | null>(null);
+  const [agentlyAuth, setAgentlyAuth] = useState<AgentlyProgress | null>(null);
   const [authorizing, setAuthorizing] = useState(false);
   const verificationRequest = useRef<AbortController | null>(null);
   const detected = detectProvider(email);
   const provider = providerId === 'auto' ? detected : providerPresets.find(item => item.id === providerId);
   const preset = providerId === 'discovered' ? discovered : provider;
   const providerHints = provider ?? (providerId === 'discovered' ? providerPresets.find(item => item.imap.host === discovered?.imap.host && item.smtp.host === discovered?.smtp.host) : undefined);
-  const oauthProvider = provider?.id === 'gmail' || (providerId === 'discovered' && discovered?.imap.host === 'imap.gmail.com') ? 'google'
+  const isAgently = settings?.protocol === 'agently' || provider?.id === 'agently';
+  const oauthProvider = isAgently ? undefined
+    : provider?.id === 'gmail' || (providerId === 'discovered' && discovered?.imap.host === 'imap.gmail.com') ? 'google'
     : ['outlook', 'microsoft365'].includes(provider?.id ?? '') || (providerId === 'discovered' && discovered?.imap.host === 'outlook.office365.com') ? 'microsoft' : settings?.oauth?.provider;
   const useOAuth = !!oauthProvider && (authMode !== 'password' || !!preset?.requiresOAuth);
-  const blocked = !!preset?.requiresOAuth && !oauthProvider;
+  const blocked = !isAgently && !!preset?.requiresOAuth && !oauthProvider;
   const clients = useQuery({ queryKey: ['oauth-clients'], queryFn: () => api<OAuthClientSettings>('/oauth/clients'), enabled: useOAuth });
   const start = useMutation({ mutationFn: (input: OAuthStart) => api<OAuthStarted>('/oauth/start', json('POST', input)), onSuccess: setAuthorization });
+  const startAgently = useMutation({ mutationFn: (input: AgentlyStart) => api<AgentlyProgress>('/agently/start', json('POST', input)), onSuccess: setAgentlyAuth });
   useEffect(() => () => { if (authorization) void api(`/oauth/sessions/${authorization.id}`, json('DELETE', {})).catch(() => {}); }, [authorization]);
+  useEffect(() => () => { if (agentlyAuth) void api(`/agently/sessions/${agentlyAuth.id}`, json('DELETE', {})).catch(() => {}); }, [agentlyAuth]);
   function saved(id: string) { query.removeQueries({ queryKey: ['account-settings', accountId] }); void query.invalidateQueries(); onSaved?.(id); onClose(); }
   const save = useMutation({ mutationFn: (input: AccountInput | AccountUpdate) => api<{ id?: string }>(accountId ? `/accounts/${accountId}` : '/accounts', json(accountId ? 'PUT' : 'POST', input)),
     onSuccess: result => { const id = accountId ?? result.id; if (id) saved(id); } });
   const verify = useMutation({ mutationFn: ({ input, signal }: { input: AccountUpdate; signal: AbortSignal }) => api<AccountVerification>(`/accounts/${accountId}/verify`, { ...json('POST', input), signal }) });
-  const busy = save.isPending || start.isPending;
+  const busy = save.isPending || start.isPending || startAgently.isPending;
   useEffect(() => () => { verificationRequest.current?.abort(); }, []);
   function cancelVerification() { verificationRequest.current?.abort(); verificationRequest.current = null; verify.reset(); }
   const discover = useMutation({ mutationFn: (address: string) => api<{ config: AutoConfig | null }>('/autoconfig', json('POST', { email: address.trim() })),
@@ -65,13 +71,29 @@ function AccountEditor({ accountId, settings, onClose, onSaved }: { accountId?: 
     } });
   function submit(element: HTMLFormElement, action: 'save' | 'verify' | 'authorize' | 'connect') {
     const form = new FormData(element);
-    save.reset(); cancelVerification(); start.reset();
+    save.reset(); cancelVerification(); start.reset(); startAgently.reset();
     const value = (key: string) => String(form.get(key) ?? '').trim();
+    if (isAgently && (action === 'authorize' || action === 'connect')) {
+      const parsed = agentlyStartSchema.safeParse({
+        accountId,
+        name: value('name') || undefined,
+        receiveEnabled,
+        sendEnabled,
+        proxyMode,
+        proxy: proxyMode === 'custom' ? value('proxy') || undefined : undefined,
+      });
+      if (!parsed.success) { setError(describeIssues(parsed.error.issues, labels)); return; }
+      setError('');
+      startAgently.mutate(parsed.data);
+      return;
+    }
     const password = String(form.get('password') ?? '');
-    const server = (protocol: 'imap' | 'smtp') => ({ host: value(`${protocol}Host`), port: Number(value(`${protocol}Port`)), security: value(`${protocol}Security`),
-      user: value(`${protocol}User`) || value('email'), password: String(form.get(`${protocol}Password`) || password) || (accountId ? undefined : '') });
-    const account = { name: value('name') || preset?.name || value('email'), email: value('email'), receiveEnabled, sendEnabled,
-      imap: server('imap'), smtp: server('smtp'), proxyMode, proxy: proxyMode === 'custom' ? value('proxy') || undefined : undefined, sentCopy: value('sentCopy') };
+    const server = (protocol: 'imap' | 'smtp') => isAgently
+      ? { host: 'api.agent.qq.com', port: 443, security: 'tls', user: settings?.email || value('email') || 'agently', password: undefined }
+      : { host: value(`${protocol}Host`), port: Number(value(`${protocol}Port`)), security: value(`${protocol}Security`),
+          user: value(`${protocol}User`) || value('email'), password: String(form.get(`${protocol}Password`) || password) || (accountId ? undefined : '') };
+    const account = { name: value('name') || preset?.name || settings?.email || value('email'), email: isAgently && settings?.email ? settings.email : value('email'), receiveEnabled, sendEnabled,
+      imap: server('imap'), smtp: server('smtp'), proxyMode, proxy: proxyMode === 'custom' ? value('proxy') || undefined : undefined, sentCopy: isAgently ? 'server' : value('sentCopy') };
     const focusInvalid = (issues: { path: PropertyKey[] }[]) => {
       const [head, tail] = issues[0]?.path ?? [];
       const fieldName = head === 'imap' || head === 'smtp'
@@ -108,24 +130,41 @@ function AccountEditor({ accountId, settings, onClose, onSaved }: { accountId?: 
       : globalProxy.data?.display ? `当前全局代理：${globalProxy.data.display}` : '全局未设置代理，将直接连接。'}</p>}
     <label style={proxyMode !== 'custom' ? { display: 'none' } : undefined}>独立代理地址<input name="proxy" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder={settings?.proxyDisplay ? `留空保留 ${settings.proxyDisplay}` : 'http://127.0.0.1:7890 或 socks5://127.0.0.1:1080'} /></label>
   </>;
+  const inSubflow = !!(authorization || agentlyAuth);
   return <Modal title={accountId ? '邮箱设置' : '连接邮箱'} dismissible={false} onClose={() => { if (!busy && !authorizing) { cancelVerification(); onClose(); } }} wide>
     {authorization && <OAuthAuthorization session={authorization} onSaved={saved} onBusy={setAuthorizing} onCancel={() => { setAuthorization(null); start.reset(); }} />}
-    <form onSubmit={event => { event.preventDefault(); submit(event.currentTarget, accountId ? 'save' : 'connect'); }} onChange={cancelVerification} className="account-form" noValidate style={authorization ? { display: 'none' } : undefined}><fieldset className="form-fields" disabled={busy}>
-      <div className="form-grid"><label>邮箱地址<input name="email" type="email" autoComplete="email" autoCapitalize="none" autoCorrect="off" spellCheck={false} required autoFocus value={email} onChange={event => setEmail(event.target.value)} placeholder="you@example.com" /></label><label>显示名称（选填）<input name="name" defaultValue={settings?.name} placeholder={preset?.name ?? '例如：工作邮箱'} /></label></div>
+    {agentlyAuth && <AgentlyAuthorization session={agentlyAuth} onSaved={saved} onBusy={setAuthorizing} onCancel={() => { setAgentlyAuth(null); startAgently.reset(); }} />}
+    <form onSubmit={event => { event.preventDefault(); submit(event.currentTarget, accountId ? 'save' : 'connect'); }} onChange={cancelVerification} className="account-form" noValidate style={inSubflow ? { display: 'none' } : undefined}><fieldset className="form-fields" disabled={busy}>
+      <div className="form-grid"><label>邮箱地址<input name="email" type="email" autoComplete="email" autoCapitalize="none" autoCorrect="off" spellCheck={false} required={!isAgently} readOnly={isAgently && !!accountId} autoFocus={!isAgently} value={email} onChange={event => setEmail(event.target.value)} placeholder={isAgently ? '授权后自动识别' : 'you@example.com'} /></label><label>显示名称（选填）<input name="name" defaultValue={settings?.name} placeholder={preset?.name ?? '例如：工作邮箱'} /></label></div>
       <div className="account-channels" role="group" aria-label="邮箱用途">
         <label className="checkbox-label"><input type="checkbox" checked={receiveEnabled} onChange={event => setReceiveEnabled(event.target.checked)} />收信</label>
         <label className="checkbox-label"><input type="checkbox" checked={sendEnabled} onChange={event => setSendEnabled(event.target.checked)} />发信</label>
       </div>
-      <label>邮箱服务商<select value={providerId} onChange={event => { setProviderId(event.target.value); setServersOpen(null); setError(''); save.reset(); setAuthMode(settings?.oauth ? 'oauth' : 'auto'); setClientSource('automatic'); }}>
+      {!(accountId && settings?.protocol === 'agently') && <label>邮箱服务商<select value={providerId} onChange={event => { setProviderId(event.target.value); setServersOpen(null); setError(''); save.reset(); setAuthMode(settings?.oauth ? 'oauth' : 'auto'); setClientSource('automatic'); }}>
         <option value="auto">自动识别{detected ? `：${detected.name}` : ''}</option>{providerPresets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         {discovered && <option value="discovered">在线配置：{discovered.name}</option>}<option value="custom">其他（手动填写服务器）</option>
-      </select></label>
-      <div className="discovery-row"><Button type="button" onClick={() => discover.mutate(email)} disabled={!email || discover.isPending}>{discover.isPending ? '正在查询…' : '在线查找服务器'}</Button>{providerHints && <a className="link-button" href={providerHints.helpUrl} target="_blank" rel="noreferrer">服务商帮助 ↗</a>}</div>
+      </select></label>}
+      {isAgently ? (
+        <div className="provider-note">
+          <strong>QQ Agent 邮箱（agent.qq.com）</strong>
+          <p>{providerHints?.hint ?? '通过 agent.qq.com 网页完成设备授权即可收发邮件。'}</p>
+          {accountId && settings?.agently?.aliasId && <p>当前别名 ID：{settings.agently.aliasId}</p>}
+          <a href="https://agent.qq.com/" target="_blank" rel="noreferrer">打开 Agent Mail 管理端 ↗</a>
+        </div>
+      ) : (
+        <div className="discovery-row"><Button type="button" onClick={() => discover.mutate(email)} disabled={!email || discover.isPending}>{discover.isPending ? '正在查询…' : '在线查找服务器'}</Button>{providerHints && <a className="link-button" href={providerHints.helpUrl} target="_blank" rel="noreferrer">服务商帮助 ↗</a>}</div>
+      )}
       {blocked && <p className="error" role="alert">此服务商的 OAuth 暂不支持。</p>}
-      {!useOAuth && !blocked && <label>{providerHints?.passwordLabel ?? '密码或授权码'}{accountId && '（留空不改）'}<input name="password" type="password" autoComplete="new-password" required={!accountId} placeholder={accountId ? '同时更新收发信密码，发信可下方另填' : ''} /></label>}
-      {/* Google and Microsoft are often only reachable through a proxy, so for them the field is not tucked away below. */}
-      {oauthProvider && proxyFields}
-      <details className="advanced" open={serversOpen ?? !preset} onToggle={event => { const next = event.currentTarget.open; if (next !== (serversOpen ?? !preset)) setServersOpen(next); }}>
+      {!useOAuth && !isAgently && !blocked && <label>{providerHints?.passwordLabel ?? '密码或授权码'}{accountId && '（留空不改）'}<input name="password" type="password" autoComplete="new-password" required={!accountId} placeholder={accountId ? '同时更新收发信密码，发信可下方另填' : ''} /></label>}
+      {/* Google, Microsoft and Agently expose proxy selection upfront. */}
+      {(oauthProvider || isAgently) && proxyFields}
+      {isAgently && accountId && (
+        <div className="account-oauth-settings">
+          <h3>设备授权</h3>
+          <div><Button type="button" onClick={event => submit(event.currentTarget.form!, 'authorize')}>重新授权 QQ Agent 邮箱</Button></div>
+        </div>
+      )}
+      {!isAgently && <details className="advanced" open={serversOpen ?? !preset} onToggle={event => { const next = event.currentTarget.open; if (next !== (serversOpen ?? !preset)) setServersOpen(next); }}>
         <summary>高级设置{preset && <span>已按 {preset.name} 填好</span>}</summary>
         <div className="form-grid" key={presetKey} style={!receiveEnabled || !sendEnabled ? { gridTemplateColumns: '1fr' } : undefined}>{(['imap', 'smtp'] as const).map(protocol => {
           const server = preset?.[protocol] ?? settings?.[protocol];
@@ -145,15 +184,15 @@ function AccountEditor({ accountId, settings, onClose, onSaved }: { accountId?: 
           <OAuthClientFields provider={oauthProvider} source={clientSource} onSource={setClientSource} saved={settings?.oauth?.client} clients={clients.data} />
           {accountId && <div><Button type="button" disabled={!clients.data} onClick={event => submit(event.currentTarget.form!, 'authorize')}>{settings?.oauth ? '重新授权' : '使用 OAuth 授权'}</Button></div>}
         </div>}
-      </details>
+      </details>}
     </fieldset>
-    {(error || save.error || verify.error || discover.error || start.error || clients.error) && <p className="error" role="alert">{error || save.error?.message || verify.error?.message || discover.error?.message || start.error?.message || clients.error?.message}</p>}
+    {(error || save.error || verify.error || discover.error || start.error || startAgently.error || clients.error) && <p className="error" role="alert">{error || save.error?.message || verify.error?.message || discover.error?.message || start.error?.message || startAgently.error?.message || clients.error?.message}</p>}
     {verify.data && <div className="connection-check" role="status">
-      {(['imap', 'smtp'] as const).map(protocol => <p key={protocol} className={`connection-check-${verify.data[protocol].status}`}><strong>{protocol === 'imap' ? '收信（IMAP）' : '发信（SMTP）'}：</strong>{verify.data[protocol].status === 'success' ? '连接正常' : verify.data[protocol].status === 'disabled' ? '未开启' : verify.data[protocol].error}</p>)}
+      {(['imap', 'smtp'] as const).map(protocol => <p key={protocol} className={`connection-check-${verify.data[protocol].status}`}><strong>{isAgently ? (protocol === 'imap' ? '收信通道' : '发信通道') : (protocol === 'imap' ? '收信（IMAP）' : '发信（SMTP）')}：</strong>{verify.data[protocol].status === 'success' ? '连接正常' : verify.data[protocol].status === 'disabled' ? '未开启' : verify.data[protocol].error}</p>)}
     </div>}
     <div className="form-footer account-form-actions">
       <div className="button-row">{accountId && <Button type="button" disabled={busy} onClick={event => { if (verify.isPending) cancelVerification(); else submit(event.currentTarget.form!, 'verify'); }}>{verify.isPending ? '取消校验' : '校验连接'}</Button>}
-      <Button type="submit" variant="primary" disabled={busy || (!accountId && (blocked || (useOAuth && !clients.data)))}>{save.isPending ? '正在保存…' : start.isPending ? '正在处理…' : accountId ? '保存设置' : blocked ? '暂不支持' : useOAuth ? '开始 OAuth 授权' : '连接'}</Button></div></div>
+      <Button type="submit" variant="primary" disabled={busy || (!accountId && (blocked || (useOAuth && !clients.data)))}>{save.isPending ? '正在保存…' : (start.isPending || startAgently.isPending) ? '正在处理…' : accountId ? '保存设置' : blocked ? '暂不支持' : isAgently ? '开始 QQ Agent 授权' : useOAuth ? '开始 OAuth 授权' : '连接'}</Button></div></div>
     </form>
   </Modal>;
 }

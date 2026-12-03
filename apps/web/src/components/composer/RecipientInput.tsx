@@ -13,9 +13,10 @@ type Props = {
   autoFocus?: boolean;
   disabled?: boolean;
   onChange: (nextValue: string) => void;
+  onPendingChange?: (pendingText: string) => void;
 };
 
-export function RecipientInput({ id, label, value, placeholder, autoFocus = false, disabled = false, onChange }: Props) {
+export function RecipientInput({ id, label, value, placeholder, autoFocus = false, disabled = false, onChange, onPendingChange }: Props) {
   const entries = useMemo(() => parseRecipients(value), [value]);
   const [draftText, setDraftText] = useState('');
   const [debounced, setDebounced] = useState('');
@@ -23,6 +24,7 @@ export function RecipientInput({ id, label, value, placeholder, autoFocus = fals
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listboxId = useId();
+  const updateDraftText = (next: string) => { setDraftText(next); onPendingChange?.(next); };
 
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(draftText.trim()), 160);
@@ -63,7 +65,7 @@ export function RecipientInput({ id, label, value, placeholder, autoFocus = fals
     const token = parseRecipientToken(contact.name ? `${contact.name} <${contact.address}>` : contact.address);
     const next = [...entries, token];
     onChange(formatRecipients(next));
-    setDraftText('');
+    updateDraftText('');
     inputRef.current?.focus();
   }
 
@@ -76,7 +78,7 @@ export function RecipientInput({ id, label, value, placeholder, autoFocus = fals
     if (disabled) return;
     const target = entries[index];
     removeAt(index);
-    setDraftText(target.raw);
+    updateDraftText(target.raw);
     requestAnimationFrame(() => inputRef.current?.focus());
   }
 
@@ -109,13 +111,13 @@ export function RecipientInput({ id, label, value, placeholder, autoFocus = fals
       if (draftText.trim()) {
         event.preventDefault();
         commitTokens(draftText);
-        setDraftText('');
+        updateDraftText('');
       }
       return;
     }
     if (event.key === 'Tab' && draftText.trim()) {
       commitTokens(draftText);
-      setDraftText('');
+      updateDraftText('');
       return;
     }
     if (event.key === 'Backspace' && !draftText && entries.length > 0) {
@@ -129,14 +131,14 @@ export function RecipientInput({ id, label, value, placeholder, autoFocus = fals
     if (text && /[,;，；\n\r]/.test(text)) {
       event.preventDefault();
       commitTokens(`${draftText} ${text}`);
-      setDraftText('');
+      updateDraftText('');
     }
   }
 
   function handleBlur() {
     if (draftText.trim()) {
       commitTokens(draftText);
-      setDraftText('');
+      updateDraftText('');
     }
     setFocused(false);
   }
@@ -196,7 +198,7 @@ export function RecipientInput({ id, label, value, placeholder, autoFocus = fals
         placeholder={entries.length ? '' : placeholder}
         onFocus={() => setFocused(true)}
         onBlur={handleBlur}
-        onChange={event => setDraftText(event.target.value)}
+        onChange={event => updateDraftText(event.target.value)}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
       />

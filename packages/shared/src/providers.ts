@@ -89,6 +89,14 @@ export const providerPresets: ProviderPreset[] = [
     hint: '组织管理员需要允许 IMAP、SMTP AUTH 和相应的委托权限。',
     helpUrl: 'https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth',
   },
+  {
+    id: 'agently', name: 'QQ Agent 邮箱（agent.qq.com）', domains: ['agent.qq.com'],
+    imap: { host: 'api.agent.qq.com', port: 443, security: 'tls' },
+    smtp: { host: 'api.agent.qq.com', port: 443, security: 'tls' },
+    sentCopy: 'server', passwordLabel: '设备授权登录', requiresOAuth: true,
+    hint: '通过 agent.qq.com 网页完成设备授权即可收发邮件，无需密码。服务商限频 10 次/分、200 次/时、每日发信 50 封。',
+    helpUrl: 'https://agent.qq.com/',
+  },
 ];
 
 export function detectProvider(email: string): ProviderPreset | undefined {

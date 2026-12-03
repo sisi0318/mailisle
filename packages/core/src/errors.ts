@@ -1,6 +1,6 @@
 /** An error whose message was written for the person using the app and is safe to show as it is. */
 export class UserError extends Error {
-  constructor(message: string, readonly status: 400 | 404 | 409 | 413 | 502 | 503 = 400) {
+  constructor(message: string, readonly status: 400 | 404 | 409 | 413 | 429 | 502 | 503 = 400) {
     super(message);
     this.name = 'UserError';
   }
@@ -22,7 +22,7 @@ export function publicError(error: unknown): string {
   return '邮件操作未完成，请稍后重试';
 }
 
-export function errorStatus(error: unknown): 400 | 404 | 409 | 413 | 500 | 502 | 503 {
+export function errorStatus(error: unknown): 400 | 404 | 409 | 413 | 429 | 500 | 502 | 503 {
   if (error instanceof UserError) return error.status;
   const details = error as { code?: unknown; authenticationFailed?: boolean; path?: unknown } | undefined;
   const code = typeof details?.code === 'string' ? details.code : undefined;

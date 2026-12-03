@@ -12,6 +12,7 @@ import { composeDraft } from './compose';
 import { extractInlineUploadIds, rewriteInlineImagesToCid } from './mail-render';
 import { OAuthManager, type AccountConfig } from './oauth';
 import { OAuthFlow } from './oauth-flow';
+import { AgentlyAdapter, AgentlyAuthFlow, AgentlyTokenManager } from './agently';
 import { publicError, UserError } from './errors';
 import { proxyDisplay } from './proxy';
 import { abortable, settleWithin } from './cancellation';
@@ -34,15 +35,20 @@ export class MailService {
   private operations = new Map<string, Map<Promise<unknown>, string>>();
   private epochs = new Map<string, AccountEpoch>();
   private reconnecting = new Map<string, { epoch: AccountEpoch; done: Promise<void> }>();
+  private lastAgentlyPoll = new Map<string, number>();
   private nextCleanup = 0;
   readonly oauth: OAuthManager;
   readonly oauthFlow: OAuthFlow;
+  readonly agentlyTokens: AgentlyTokenManager;
+  readonly agentlyFlow: AgentlyAuthFlow;
 
   constructor(readonly store: MailStore, private vault: Vault, readonly cache: BodyCache,
     private adapterFactory: (config: AccountConfig, accessToken?: () => Promise<string>, signal?: AbortSignal) => MailAdapter = (config, token, signal) => new ImapAdapter(config, undefined, token, signal), readonly uploads?: UploadStore,
     oauth = new OAuthManager(store, vault), private timeouts = accountWorkTimeouts) {
     this.oauth = oauth;
     this.oauthFlow = new OAuthFlow(oauth);
+    this.agentlyTokens = new AgentlyTokenManager(store, vault, oauth);
+    this.agentlyFlow = new AgentlyAuthFlow(oauth);
     this.prefetcher = new BodyPrefetcher(store, cache,
       id => this.makeAdapter(this.accountConfig(id), () => id), {
         change: accountId => this.emit({ type: 'change', accountId, contentOnly: true }),
@@ -54,7 +60,17 @@ export class MailService {
     this.stopped = false;
     this.prefetcher.start();
     const tick = () => {
-      for (const account of this.store.accounts()) if (account.receiveEnabled) void this.sync(account.id);
+      const now = Date.now();
+      for (const account of this.store.accounts()) {
+        if (!account.receiveEnabled) continue;
+        // Agently enforces strict 10 req/min and 200 req/hr quotas, so poll it every 5 minutes in the background.
+        if (this.isAgentlyAccount(account.id)) {
+          const last = this.lastAgentlyPoll.get(account.id) ?? 0;
+          if (now - last < 5 * 60_000) continue;
+          this.lastAgentlyPoll.set(account.id, now);
+        }
+        void this.sync(account.id);
+      }
       if (Date.now() >= this.nextCleanup) {
         this.nextCleanup = Date.now() + 3_600_000;
         void this.uploads?.cleanup().catch(error => console.warn('临时附件清理失败', publicError(error)));
@@ -69,6 +85,7 @@ export class MailService {
     this.stopped = true;
     clearInterval(this.timer);
     this.oauthFlow.close();
+    this.agentlyFlow.close();
     const accounts = new Set([...this.epochs.keys(), ...this.adapters.keys(), ...this.running.keys()]);
     await Promise.allSettled([...accounts].map(id => this.pauseAccount(id, 'shutdown')));
     await Promise.allSettled([...this.reconnecting.values()].map(work => work.done));
@@ -120,14 +137,15 @@ export class MailService {
     const config = this.accountConfig(id);
     const { password: _imapPassword, ...imap } = config.imap;
     const { password: _smtpPassword, ...smtp } = config.smtp;
-    return { name: config.name, email: config.email, sentCopy: config.sentCopy, imap, smtp,
+    return { protocol: config.protocol ?? 'imap', name: config.name, email: config.email, sentCopy: config.sentCopy, imap, smtp,
       receiveEnabled: config.receiveEnabled, sendEnabled: config.sendEnabled,
       ...(config.oauth ? { oauth: { provider: config.oauth.provider, client: { source: config.oauth.client.source, clientId: config.oauth.client.clientId, hasSecret: !!config.oauth.client.clientSecret } } } : {}),
+      ...(config.agently ? { agently: { aliasId: config.agently.aliasId } } : {}),
       proxyMode: this.oauth.proxies.mode(config), proxyDisplay: proxyDisplay(config.proxy), globalProxyDisplay: this.oauth.proxies.settings().display };
   }
   async updateAccount(id: string, input: AccountUpdate) {
     const config = this.updatedAccountConfig(id, input);
-    await this.replaceAccount(id, config, !!config.oauth);
+    await this.replaceAccount(id, config, !!config.oauth, config.protocol === 'agently');
   }
   async verifyAccountSettings(id: string, input: AccountUpdate, requestSignal?: AbortSignal): Promise<AccountVerification> {
     this.assertNotChanging(id);
@@ -160,11 +178,19 @@ export class MailService {
     await this.replaceAccount(id, { ...config, ...this.oauth.proxies.prepare(config, this.accountConfig(id)) });
     return id;
   }
-  private replaceAccount(id: string, config: AccountConfig, keepOAuth = false) {
+  async saveAgentlyAccount(config: AccountConfig, id?: string) {
+    if (!id) return this.addAccount(config);
+    await this.replaceAccount(id, { ...config, ...this.oauth.proxies.prepare(config, this.accountConfig(id)) });
+    return id;
+  }
+  private replaceAccount(id: string, config: AccountConfig, keepOAuth = false, keepAgently = false) {
     this.assertNotChanging(id);
     const old = this.accountConfig(id);
     if (keepOAuth) config.oauth = old.oauth;
-    const reset = old.imap.host !== config.imap.host || old.imap.port !== config.imap.port || old.imap.user !== config.imap.user;
+    if (keepAgently) config.agently = old.agently;
+    const reset = old.protocol !== config.protocol
+      || (config.protocol === 'agently' ? old.agently?.aliasId !== config.agently?.aliasId
+        : old.imap.host !== config.imap.host || old.imap.port !== config.imap.port || old.imap.user !== config.imap.user);
     const cached = reset ? this.store.messageIds(id) : [];
     this.store.updateAccount(id, config.name, config.email, this.vault.encrypt(config), reset, config);
     console.info('[account-work]', { accountId: id, version: this.epoch(id).version + 1, phase: 'config-saved' });
@@ -513,7 +539,8 @@ export class MailService {
         this.store.syncStatus(id, null);
         this.emit({ type: 'sync', accountId: id, state: 'idle' });
       }
-      void this.prefetcher.schedule(id);
+      // Agently lists already supply snippets and enforce 10 req/min; skip blind body prefetching.
+      if (!this.isAgentlyAccount(id)) void this.prefetcher.schedule(id);
     } catch (error) {
       if (!this.currentEpoch(id, epoch) || this.changingAccounts.has(id)) return;
       // What went wrong first is the more useful thing to show than the reconnect that failed after it.
@@ -558,6 +585,15 @@ export class MailService {
   }
   private updatedAccountConfig(id: string, input: AccountUpdate): AccountConfig {
     const old = this.accountConfig(id);
+    if (old.protocol === 'agently') {
+      return {
+        ...old,
+        name: input.name,
+        receiveEnabled: input.receiveEnabled,
+        sendEnabled: input.sendEnabled,
+        ...this.oauth.proxies.prepare(input, old),
+      };
+    }
     if (!input.receiveEnabled && !input.imap.host) input = { ...input, imap: { ...old.imap, password: undefined } };
     if (!input.sendEnabled && !input.smtp.host) input = { ...input, smtp: { ...old.smtp, password: undefined } };
     if (old.oauth && (input.imap.password || input.smtp.password)) throw new UserError('OAuth 邮箱不使用密码，请在高级设置中重新授权');
@@ -571,6 +607,10 @@ export class MailService {
       smtp: { ...input.smtp, password: input.smtp.password ?? old.smtp.password },
       ...this.oauth.proxies.prepare(input, old) };
   }
+  private isAgentlyAccount(id: string) {
+    try { return this.accountConfig(id).protocol === 'agently'; }
+    catch { return false; }
+  }
   private async verifyAccount(adapter: MailAdapter, config: AccountConfig) {
     if (config.receiveEnabled) { await adapter.connect(); return adapter.listFolders(); }
     await adapter.verifySmtp();
@@ -581,6 +621,21 @@ export class MailService {
     const initialId = accountId();
     const epoch = initialId ? this.epoch(initialId) : undefined;
     signal ??= epoch?.controller.signal;
+    if (connected.protocol === 'agently') {
+      return new AgentlyAdapter(connected, {
+        accessToken: (forceRefresh = false) => {
+          const id = accountId();
+          const accountSignal = (epoch ?? (id ? this.epoch(id) : undefined))?.controller.signal;
+          const token = this.agentlyTokens.accessToken(connected, id, forceRefresh, accountSignal);
+          return signal ? abortable(token, signal) : token;
+        },
+        resolveRemoteId: (folderId, uid) => this.store.locationRemoteId(folderId, uid),
+        onSnippet: (remoteId, snippet) => {
+          const id = accountId();
+          if (id) this.store.saveSnippet(id, remoteId, snippet);
+        },
+      }, signal);
+    }
     return this.adapterFactory(connected, config.oauth ? () => {
       const id = accountId();
       const accountSignal = (epoch ?? (id ? this.epoch(id) : undefined))?.controller.signal;

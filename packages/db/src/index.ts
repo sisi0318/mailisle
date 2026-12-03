@@ -362,6 +362,29 @@ export class MailStore {
     return this.db.select({ folder: schema.folders, uid: schema.locations.uid, flags: schema.locations.flags }).from(schema.locations)
       .innerJoin(schema.folders, eq(schema.folders.id, schema.locations.folderId)).where(eq(schema.locations.messageId, id)).all();
   }
+  /** Resolves a provider remote ID (stripping the `provider:` prefix) from a folder + UID pair. */
+  locationRemoteId(folderId: string, uid: number): string | undefined {
+    const row = this.db.select({ remoteKey: schema.messages.remoteKey })
+      .from(schema.locations)
+      .innerJoin(schema.messages, eq(schema.messages.id, schema.locations.messageId))
+      .where(and(eq(schema.locations.folderId, folderId), eq(schema.locations.uid, uid)))
+      .get();
+    return row?.remoteKey.startsWith('provider:') ? row.remoteKey.slice('provider:'.length) : undefined;
+  }
+  /** Stores a server-provided list snippet as preview when full body text has not been indexed yet. */
+  saveSnippet(accountId: string, remoteId: string, snippet: string) {
+    const preview = previewText(snippet);
+    if (!preview) return;
+    this.db.update(schema.messages)
+      .set({ preview })
+      .where(and(
+        eq(schema.messages.accountId, accountId),
+        eq(schema.messages.remoteKey, `provider:${remoteId}`),
+        eq(schema.messages.bodyIndexed, false),
+        eq(schema.messages.preview, ''),
+      ))
+      .run();
+  }
   cacheBody(id: string, text: string) {
     return this.writeBodyText(id, text, true);
   }

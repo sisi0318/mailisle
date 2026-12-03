@@ -16,10 +16,13 @@ export const oauthProviders = {
 export type OAuthEndpoints = typeof oauthProviders;
 export type OAuthClient = OAuthClientInput & { source: OAuthClientInfo['source']; pkce: boolean; redirectHost: '127.0.0.1' | 'localhost' };
 export type OAuthCredentials = { provider: OAuthProvider; client: OAuthClient; accessToken: string; refreshToken: string; expiresAt: number };
+export type AgentlyCredentials = { appId: string; aliasId: string; accessToken: string; refreshToken: string; expiresAt: number };
 export type AccountConfig = Omit<AccountInput, 'imap' | 'smtp'> & {
+  protocol?: 'imap' | 'agently';
   imap: Omit<AccountInput['imap'], 'password'> & { password?: string };
   smtp: Omit<AccountInput['smtp'], 'password'> & { password?: string };
   oauth?: OAuthCredentials;
+  agently?: AgentlyCredentials;
 };
 const tokenSchema = z.object({ access_token: z.string().min(1).regex(/^[^\x00-\x20\x7f]+$/), token_type: z.string().regex(/^bearer$/i),
   expires_in: z.number().positive().finite(), refresh_token: z.string().min(1).optional(), scope: z.string().optional() });
