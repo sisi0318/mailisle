@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { FileText, Inbox, Mail, Menu, Plus, RefreshCw, Search, Send, TriangleAlert, X } from 'lucide-react';
-import { MAX_BATCH_MESSAGES, type Account, type ComposeMode, type Draft, type DraftSummary, type Folder, type Message, type MessageAction, type MessageActionResult, type MessagePage, type SyncEvent, type UnreadCounts, type UpdateState } from '@mail/shared';
+import { MAX_BATCH_MESSAGES, type Account, type ComposeMode, type Draft, type DraftSummary, type Folder, type Message, type MessageAction, type MessageActionResult, type MessagePage, type NewMailPreview, type NotificationStatus, type SyncEvent, type UnreadCounts, type UpdateState } from '@mail/shared';
 import { api, json } from './api';
 import { accountColor, folderList } from './format';
 import { Button, ConfirmModal, useMedia } from './components/ui';
@@ -9,7 +9,7 @@ import { Login, SessionLock } from './components/Login';
 import { MessageList } from './components/MessageList';
 import { RawMessageModal, Reader, ReaderEmpty } from './components/Reader';
 import { QuickFilters, type MailFilters } from './components/QuickFilters';
-import { notifyNewMail, onOpenMailNotification } from './notifications';
+import { notifyNewMail, onOpenMailNotification, syncWebPushSubscription } from './notifications';
 import { Sidebar, type Filter } from './components/Sidebar';
 import { DraftList } from './components/DraftList';
 import type { MailActionTarget } from './components/MailActions';
@@ -79,6 +79,13 @@ function Mailbox({ locked, openedNotification, consumeNotification, onLogout }: 
   const folders = useQuery({ queryKey: ['folders'], queryFn: () => api<Folder[]>('/folders') });
   const counts = useQuery({ queryKey: ['counts'], queryFn: () => api<UnreadCounts>('/counts') });
   const updateStatus = useQuery({ queryKey: ['update-status'], queryFn: () => api<UpdateState>('/updates/status'), enabled: !locked });
+  const notificationStatus = useQuery({ queryKey: ['notification-settings'], queryFn: () => api<NotificationStatus>('/settings/notifications'), enabled: !locked });
+  const showNotificationDetailsRef = useRef(true);
+  showNotificationDetailsRef.current = notificationStatus.data?.showDetails ?? true;
+  useEffect(() => {
+    if (locked || !notificationStatus.data?.vapidPublicKey) return;
+    void syncWebPushSubscription(notificationStatus.data.vapidPublicKey);
+  }, [locked, notificationStatus.data?.vapidPublicKey]);
   const checkedOnOpen = useRef(false);
   useEffect(() => {
     if (locked || checkedOnOpen.current) return;
@@ -202,6 +209,7 @@ function Mailbox({ locked, openedNotification, consumeNotification, onLogout }: 
     let lastEvent = 0;
     const pending = new Set<string>();
     const newMail = new Set<string>();
+    const newMailPreviews = new Map<string, NewMailPreview>();
     const refresh = (keys = ['accounts', 'folders', 'messages', 'thread', 'counts', 'drafts']) => {
       keys.forEach(key => pending.add(key));
       if (timer) return;
@@ -210,14 +218,17 @@ function Mailbox({ locked, openedNotification, consumeNotification, onLogout }: 
     const updateMessage = (event: Event) => {
       lastEvent = Date.now();
       const update = JSON.parse((event as MessageEvent<string>).data) as SyncEvent;
-      if (update.type === 'settings') { refresh(['global-proxy', 'oauth-clients', 'update-settings', 'update-status']); return; }
+      if (update.type === 'settings') { refresh(['global-proxy', 'oauth-clients', 'update-settings', 'update-status', 'notification-settings']); return; }
       if (update.type === 'new-mail') {
         update.messageIds.forEach(id => newMail.add(id));
+        update.previews?.forEach(item => newMailPreviews.set(item.id, item));
         notificationTimer ??= setTimeout(() => {
           notificationTimer = undefined;
           const ids = [...newMail];
+          const previews = [...newMailPreviews.values()];
           newMail.clear();
-          void notifyNewMail(ids, () => active).catch(() => {});
+          newMailPreviews.clear();
+          void notifyNewMail(ids, () => active, { previews, showDetails: showNotificationDetailsRef.current }).catch(() => {});
         }, 400);
         refresh(['messages', 'counts']);
         return;

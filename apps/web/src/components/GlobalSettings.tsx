@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Bell, ChevronRight, Info, KeyRound, Network, RefreshCw } from 'lucide-react';
-import type { GlobalProxySettings, OAuthClientSettings, OAuthProvider, UpdateSettings } from '@mail/shared';
+import type { GlobalProxySettings, NotificationSettings as NotificationPreferences, NotificationStatus, OAuthClientSettings, OAuthProvider, UpdateSettings } from '@mail/shared';
 import { api, json } from '../api';
 import { Button, Modal } from './ui';
 import { About, type AboutPage } from './About';
-import { browserNotificationsEnabled, notificationPermission, setBrowserNotifications } from '../notifications';
+import { browserNotificationsEnabled, getWebPushEndpoint, notificationPermission, setBrowserNotifications, webPushSupported } from '../notifications';
 
 type Page = 'home' | 'proxy' | 'apps' | 'microsoft' | 'google' | 'updates' | 'notifications' | AboutPage;
-const titles: Record<Page, string> = { home: '设置', proxy: '网络代理', apps: '自定义授权应用', microsoft: 'Microsoft', google: 'Google', updates: '更新设置', notifications: '浏览器通知', about: '关于', license: '开源许可', components: '上游开源组件', disclaimer: '免责声明' };
+const titles: Record<Page, string> = { home: '设置', proxy: '网络代理', apps: '自定义授权应用', microsoft: 'Microsoft', google: 'Google', updates: '更新设置', notifications: '系统通知', about: '关于', license: '开源许可', components: '上游开源组件', disclaimer: '免责声明' };
 export function GlobalSettings({ onClose, onUpdates }: { onClose: () => void; onUpdates: () => void }) {
   const query = useQueryClient();
   const [page, setPage] = useState<Page>('home');
@@ -48,7 +48,7 @@ export function GlobalSettings({ onClose, onUpdates }: { onClose: () => void; on
     {page === 'home' && <div className="settings-menu">
       <button onClick={() => navigate('proxy')}><Network size={21} /><span><strong>网络代理</strong><small>{proxy.data?.configured ? '已设置全局代理' : '未设置'}</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('apps')}><KeyRound size={21} /><span><strong>自定义授权应用</strong><small>Microsoft、Google 授权设置</small></span><ChevronRight size={17} /></button>
-      <button onClick={() => navigate('notifications')}><Bell size={21} /><span><strong>浏览器通知</strong><small>新邮件的系统提醒</small></span><ChevronRight size={17} /></button>
+      <button onClick={() => navigate('notifications')}><Bell size={21} /><span><strong>系统通知</strong><small>本机桌面弹窗与离线 Web 推送</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('updates')}><RefreshCw size={21} /><span><strong>更新设置</strong><small>检查频率、渠道与代理</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('about')}><Info size={21} /><span><strong>关于</strong><small>项目、开源许可与使用说明</small></span><ChevronRight size={17} /></button>
     </div>}
@@ -101,29 +101,133 @@ export function GlobalSettings({ onClose, onUpdates }: { onClose: () => void; on
 }
 
 function NotificationSettings() {
-  const [enabled, setEnabled] = useState(browserNotificationsEnabled);
+  const query = useQueryClient();
+  const status = useQuery({ queryKey: ['notification-settings'], queryFn: () => api<NotificationStatus>('/settings/notifications') });
+  const proxy = useQuery({ queryKey: ['global-proxy'], queryFn: () => api<GlobalProxySettings>('/settings/proxy') });
+  const [browserEnabled, setBrowserEnabled] = useState(browserNotificationsEnabled);
   const [permission, setPermission] = useState(notificationPermission);
-  const [pending, setPending] = useState(false);
+  const [pushEndpoint, setPushEndpoint] = useState<string | null>(null);
+  const [browserPending, setBrowserPending] = useState(false);
+  const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+
+  const saveServer = useMutation({
+    mutationFn: (next: NotificationPreferences) => api<NotificationStatus>('/settings/notifications', json('PUT', next)),
+    onSuccess: data => {
+      query.setQueryData(['notification-settings'], data);
+      setError('');
+      setMessage('通知设置已保存。');
+    },
+    onError: err => { setMessage(''); setError((err as Error).message); },
+  });
+
+  const sendTest = useMutation({
+    mutationFn: (channel: 'desktop' | 'webpush') => api<{ sent: number; removed: number; failed: number }>('/notifications/test', json('POST', { channel })),
+    onSuccess: (res, channel) => {
+      setError('');
+      setMessage(channel === 'desktop' ? '已发送本机桌面测试通知，请查看系统右下角。' : `已向 ${res.sent} 台已订阅设备发送测试推送。`);
+      void query.invalidateQueries({ queryKey: ['notification-settings'] });
+    },
+    onError: err => { setMessage(''); setError((err as Error).message); },
+  });
+
   useEffect(() => {
-    const refresh = () => { setEnabled(browserNotificationsEnabled()); setPermission(notificationPermission()); };
+    const refresh = () => {
+      setBrowserEnabled(browserNotificationsEnabled());
+      setPermission(notificationPermission());
+      void getWebPushEndpoint().then(setPushEndpoint);
+    };
+    refresh();
     window.addEventListener('focus', refresh);
     window.addEventListener('storage', refresh);
     return () => { window.removeEventListener('focus', refresh); window.removeEventListener('storage', refresh); };
   }, []);
-  async function toggle() {
-    setPending(true);
-    setError('');
-    try { setEnabled(await setBrowserNotifications(!enabled)); }
-    catch { setError('无法修改通知，请在浏览器的网站设置中检查权限。'); }
-    finally { setPermission(notificationPermission()); setPending(false); }
+
+  function updateServer(patch: Partial<NotificationPreferences>) {
+    if (!status.data) return;
+    const { desktopEnabled, webPushEnabled, showDetails, useGlobalProxy } = status.data;
+    saveServer.mutate({ desktopEnabled, webPushEnabled, showDetails, useGlobalProxy, ...patch });
   }
+
+  async function toggleBrowser() {
+    setBrowserPending(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await setBrowserNotifications(!browserEnabled, status.data?.vapidPublicKey);
+      setBrowserEnabled(result.enabled);
+      setPushEndpoint(await getWebPushEndpoint());
+      void query.invalidateQueries({ queryKey: ['notification-settings'] });
+      if (result.pushWarning) setMessage(result.pushWarning);
+      else if (result.enabled) setMessage(result.webPushActive ? '已启用浏览器通知与离线 Web 推送，关闭网页后也可接收。' : '已启用浏览器通知（保持网页打开时生效）。');
+      else setMessage('已关闭当前浏览器的通知与 Web 推送。');
+    } catch {
+      setError('无法修改通知权限，请在浏览器的网站设置中检查通知权限。');
+    } finally {
+      setPermission(notificationPermission());
+      setBrowserPending(false);
+    }
+  }
+
+  if (status.isPending) return <p role="status">正在读取通知设置…</p>;
+  if (status.error || !status.data) return <p className="error" role="alert">{status.error?.message ?? '无法读取通知设置'}</p>;
+
+  const data = status.data;
+  const busy = saveServer.isPending || sendTest.isPending || browserPending;
+  const pushSupported = webPushSupported();
+
   return <div className="settings-form">
-    <p className="settings-intro">保持信屿页面打开并登录，即可接收新邮件提醒。系统通知只显示来信数量。</p>
-    {permission === 'unavailable' && <p className="hint">浏览器通知需要受支持的浏览器，并通过 HTTPS 或本机地址打开信屿。</p>}
-    {permission === 'denied' && <p className="hint">此网站的通知已被浏览器阻止。请在浏览器的网站设置中允许通知。</p>}
+    <p className="settings-intro">支持「本机原生桌面通知」和「离线 Web 推送（Web Push）」两种方式，关闭网页后也能在系统右下角收到新邮件提醒。</p>
+
+    <fieldset className="form-fields" disabled={busy}>
+      <legend>通知内容</legend>
+      <label className="settings-switch">
+        <span><strong>显示发件人与邮件主题</strong><small>关闭后仅显示“收到 N 封新的未读邮件”以保护隐私</small></span>
+        <input type="checkbox" switch="" role="switch" checked={data.showDetails} onChange={event => updateServer({ showDetails: event.target.checked })} />
+      </label>
+    </fieldset>
+
+    <fieldset className="form-fields" disabled={busy}>
+      <legend>本机桌面通知（服务端直推）</legend>
+      <label className="settings-switch">
+        <span><strong>启用本机系统通知</strong><small>由信屿后台直接弹出系统右下角通知，完全不依赖浏览器或 HTTPS</small></span>
+        <input type="checkbox" switch="" role="switch" checked={data.desktopEnabled} disabled={!data.desktopSupported} onChange={event => updateServer({ desktopEnabled: event.target.checked })} />
+      </label>
+      {!data.desktopSupported && <p className="hint">当前服务端运行在无桌面环境（如容器/无图形界面的 Linux），不支持本机桌面弹窗，请使用下方 Web 推送。</p>}
+      <div className="button-row">
+        <Button type="button" disabled={!data.desktopSupported || busy} onClick={() => sendTest.mutate('desktop')}>
+          {sendTest.isPending && sendTest.variables === 'desktop' ? '正在发送…' : '发送测试桌面通知'}
+        </Button>
+      </div>
+    </fieldset>
+
+    <fieldset className="form-fields" disabled={busy}>
+      <legend>浏览器与离线 Web 推送</legend>
+      <label className="settings-switch">
+        <span><strong>服务端推送到已订阅浏览器</strong><small>当前已订阅设备：{data.pushSubscriptionCount} 台（支持 Edge/Chrome/Firefox 与手机 PWA）</small></span>
+        <input type="checkbox" switch="" role="switch" checked={data.webPushEnabled} onChange={event => updateServer({ webPushEnabled: event.target.checked })} />
+      </label>
+      <label className="checkbox-label">
+        <input type="checkbox" checked={data.useGlobalProxy} onChange={event => updateServer({ useGlobalProxy: event.target.checked })} />
+        Web 推送使用全局代理（Chrome 走 Google FCM 时建议开启）
+      </label>
+      {data.useGlobalProxy && <p className="hint">{proxy.data?.configured ? `当前全局代理：${proxy.data.display}` : '全局未设置代理，将直接连接推送服务器。'}</p>}
+      {permission === 'unavailable' && <p className="hint">浏览器通知与 Web 推送需要通过 HTTPS 或本机地址（localhost / 127.0.0.1）打开信屿。</p>}
+      {permission === 'denied' && <p className="hint">此网站的通知已被浏览器阻止，请在浏览器地址栏或网站设置中允许通知。</p>}
+      {browserEnabled && permission === 'granted' && (
+        <p className="hint">{pushEndpoint ? '当前浏览器已激活离线 Web 推送（关闭网页后若浏览器在后台运行也可收到）。' : pushSupported ? '当前浏览器已开启在线通知，尚未建立离线 Web 推送订阅（可重新关闭再开启重试）。' : '当前浏览器不支持 PushManager，仅保持网页打开时生效。'}</p>
+      )}
+      <div className="button-row">
+        <Button type="button" variant={browserEnabled ? 'secondary' : 'primary'} disabled={busy || (!browserEnabled && (permission === 'denied' || permission === 'unavailable'))} onClick={() => { void toggleBrowser(); }}>
+          {browserPending ? '正在处理…' : browserEnabled ? '关闭本浏览器通知' : '启用本浏览器通知与推送'}
+        </Button>
+        <Button type="button" disabled={busy || data.pushSubscriptionCount === 0} onClick={() => sendTest.mutate('webpush')}>
+          {sendTest.isPending && sendTest.variables === 'webpush' ? '正在推送…' : '发送测试推送'}
+        </Button>
+      </div>
+    </fieldset>
+
     {error && <p className="error" role="alert">{error}</p>}
-    <div className="form-footer"><Button variant={enabled ? 'secondary' : 'primary'} disabled={pending || !enabled && (permission === 'denied' || permission === 'unavailable')}
-      onClick={() => { void toggle(); }}>{enabled ? '关闭浏览器通知' : '启用浏览器通知'}</Button></div>
+    {message && <p className="settings-saved" role="status">{message}</p>}
   </div>;
 }

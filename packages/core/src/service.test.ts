@@ -77,12 +77,32 @@ it('emits new-mail only for fresh, unread inbox inserts after a completed UID ba
   const delivered = events.flatMap(event => event.messageIds);
   expect(delivered).toHaveLength(1);
   expect(store.messageLocations(delivered[0]).map(location => location.uid)).toEqual([4]);
+  expect(events[0].previews).toEqual([{ id: delivered[0], sender: '财务部', subject: '电子发票与合同' }]);
   await service.sync(accountId);
   validity = '2';
   records = [record(6)];
   uidNext = 7;
   await service.sync(accountId);
   expect(events).toHaveLength(1);
+});
+
+it('emits new-mail for Agently hash UIDs even when a new message hashes below uidNext', async () => {
+  const events: NewMailEvent[] = [];
+  service.events.on('update', (event: SyncEvent) => { if (event.type === 'new-mail') events.push(event); });
+  let records = [record(9000, { remoteId: 'msg_old' })];
+  adapter.sync.mockImplementation(async (folder, sink) => {
+    const validity = `agently:alias_1:${folder.path.toLowerCase()}`;
+    sink.begin(validity);
+    if (folder.role === 'inbox') sink.messages(records);
+    return { cursor: { uidValidity: validity, uidNext: 9001, modseq: null }, uids: folder.role === 'inbox' ? records.map(r => r.uid) : [] };
+  });
+  await service.sync(accountId);
+  expect(events).toEqual([]);
+  // New message has a smaller hash UID (123 < 9001), which must still notify for Agently.
+  records = [record(9000, { remoteId: 'msg_old' }), record(123, { remoteId: 'msg_new', subject: 'Agent 来信' })];
+  await service.sync(accountId);
+  expect(events).toHaveLength(1);
+  expect(events[0].previews).toEqual([expect.objectContaining({ subject: 'Agent 来信' })]);
 });
 
 it('reuses the account adapter and commits flags after acknowledgement without starting a sync', async () => {

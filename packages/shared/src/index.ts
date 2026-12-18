@@ -237,8 +237,39 @@ export type InlineImage = { attachmentId: string; contentId: string; dataUrl: st
 export type MessageBody = { text: string; html: string | null; attachments: Attachment[]; inlineImages?: InlineImage[]; cc?: Address[] };
 export type RawMessage = { content: string; size: number; truncated: boolean };
 export type MessagePage = { messages: Message[]; total: number; nextOffset: number | null };
-export type NewMailEvent = { type: 'new-mail'; accountId: string; messageIds: string[] };
+export type NewMailPreview = { id: string; sender: string; subject: string };
+export type NewMailEvent = { type: 'new-mail'; accountId: string; messageIds: string[]; previews?: NewMailPreview[] };
 export type SyncEvent = { type: 'settings' } | NewMailEvent | { type: 'sync' | 'change' | 'draft'; accountId: string; messageId?: string; contentOnly?: boolean; state?: 'running' | 'idle' | 'error'; error?: string };
+
+export const notificationSettingsSchema = z.object({
+  desktopEnabled: z.boolean().default(false),
+  webPushEnabled: z.boolean().default(true),
+  showDetails: z.boolean().default(true),
+  useGlobalProxy: z.boolean().default(true),
+});
+export type NotificationSettings = z.infer<typeof notificationSettingsSchema>;
+export const defaultNotificationSettings: NotificationSettings = {
+  desktopEnabled: false,
+  webPushEnabled: true,
+  showDetails: true,
+  useGlobalProxy: true,
+};
+export type NotificationStatus = NotificationSettings & {
+  desktopSupported: boolean;
+  platform: string;
+  vapidPublicKey: string;
+  pushSubscriptionCount: number;
+};
+export const pushSubscriptionSchema = z.object({
+  endpoint: z.url().max(2048).refine(value => new URL(value).protocol === 'https:', '推送订阅地址必须为 HTTPS'),
+  keys: z.object({
+    p256dh: z.string().min(16).max(512),
+    auth: z.string().min(8).max(256),
+  }),
+});
+export type PushSubscriptionInput = z.infer<typeof pushSubscriptionSchema>;
+export const pushUnsubscribeSchema = z.object({ endpoint: z.url().max(2048) });
+export const notificationTestSchema = z.object({ channel: z.enum(['desktop', 'webpush']) });
 export type BuildInfo = { version: string; revision: string | null; localChanges: boolean | null; builtAt: string };
 export const updateSettingsSchema = z.object({
   enabled: z.boolean(), useGlobalProxy: z.boolean(),

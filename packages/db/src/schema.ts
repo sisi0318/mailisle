@@ -54,6 +54,14 @@ export const uploads = sqliteTable('uploads', {
 export const webSessions = sqliteTable('web_sessions', {
   tokenHash: text('token_hash').primaryKey(), expiresAt: integer('expires_at').notNull(),
 }, table => [index('web_sessions_expires').on(table.expiresAt)]);
+export const pushSubscriptions = sqliteTable('push_subscriptions', {
+  endpoint: text('endpoint').primaryKey(),
+  p256dh: text('p256dh').notNull(),
+  auth: text('auth').notNull(),
+  userAgent: text('user_agent').notNull().default(''),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
 export const drafts = sqliteTable('drafts', {
   id: text('id').primaryKey(), accountId: text('account_id').notNull().references(() => accounts.id, { onDelete: 'cascade' }),
   to: text('to_text').notNull().default(''), cc: text('cc_text').notNull().default(''), bcc: text('bcc_text').notNull().default(''),

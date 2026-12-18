@@ -11,19 +11,28 @@ import { bodyLimit } from 'hono/body-limit';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { accountSchema, accountUpdateSchema, composeSchema, discoverySchema, draftSchema, flagsSchema, INLINE_IMAGE_MIME, listSchema, loginSchema, MAX_ATTACHMENT_BYTES, messageBatchSchema, moveSchema, RAW_PREVIEW_BYTES, sendSchema, type RawMessage, type SyncEvent } from '@mail/shared';
 import { discoverAccount, errorStatus, publicError, UserError, verifyPassword, type MailService } from '@mail/core';
-import { accountOrderSchema, agentlyCompleteSchema, agentlyStartSchema, createFolderSchema, globalProxySchema, updateSettingsSchema, oauthStartSchema, oauthProviderSchema, oauthClientUpdateSchema, oauthCallbackSchema } from '@mail/shared';
+import { accountOrderSchema, agentlyCompleteSchema, agentlyStartSchema, createFolderSchema, globalProxySchema, notificationSettingsSchema, notificationTestSchema, pushSubscriptionSchema, pushUnsubscribeSchema, updateSettingsSchema, oauthStartSchema, oauthProviderSchema, oauthClientUpdateSchema, oauthCallbackSchema } from '@mail/shared';
 import { createAccessPolicy } from './access';
 import { SESSION_SECONDS, WebSessions } from './sessions';
 import { clientKey, LoginLimiter } from './login-limit';
 import { UpdateChecker, UpdateManager } from './updates';
+import { NotificationManager } from './notifications';
 
 const PUBLIC_PATHS = ['/api/session', '/api/login'];
 
-type Options = { service: MailService; passwordHash: string; port: number; webRoot?: string; docsRoot?: string; dev?: boolean; publicUrl?: string; https?: boolean; updates?: UpdateChecker; updateManager?: UpdateManager };
+type Options = { service: MailService; passwordHash: string; port: number; webRoot?: string; docsRoot?: string; dev?: boolean; publicUrl?: string; https?: boolean; updates?: UpdateChecker; updateManager?: UpdateManager; notifications?: NotificationManager };
 
 export function createApp({ service, passwordHash, port, webRoot, docsRoot = resolve('docs'), dev = false, publicUrl, https = false,
   updates = new UpdateChecker(undefined, undefined, () => service.oauth.proxies.globalUrl()),
-  updateManager = new UpdateManager(service.store, updates, () => service.events.emit('update', { type: 'settings' } satisfies SyncEvent)) }: Options) {
+  updateManager = new UpdateManager(service.store, updates, () => service.events.emit('update', { type: 'settings' } satisfies SyncEvent)),
+  notifications = new NotificationManager({
+    store: service.store,
+    vault: service.vault,
+    service,
+    appUrl: publicUrl ?? `${https ? 'https' : 'http'}://127.0.0.1:${port}`,
+    proxyUrl: () => service.oauth.proxies.globalUrl(),
+    onChange: () => service.events.emit('update', { type: 'settings' } satisfies SyncEvent),
+  }) }: Options) {
   const app = new Hono<{ Variables: { secureCookie: boolean } }>();
   const sessions = new WebSessions(service.store);
   const sessionEvents = new EventEmitter();
@@ -98,6 +107,27 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
     const parsed = globalProxySchema.safeParse(await readJson(c));
     if (!parsed.success) return c.json({ error: '请填写有效的 HTTP 或 SOCKS5 代理地址' }, 400);
     return c.json(await service.setGlobalProxy(parsed.data.proxy));
+  });
+  app.get('/api/settings/notifications', c => c.json(notifications.status()));
+  app.put('/api/settings/notifications', async c => {
+    const parsed = notificationSettingsSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: '通知设置不正确' }, 400);
+    return c.json(notifications.saveSettings(parsed.data));
+  });
+  app.post('/api/notifications/push/subscribe', async c => {
+    const parsed = pushSubscriptionSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0].message }, 400);
+    return c.json(notifications.subscribe(parsed.data, c.req.header('user-agent') ?? ''), 201);
+  });
+  app.post('/api/notifications/push/unsubscribe', async c => {
+    const parsed = pushUnsubscribeSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: '订阅地址不正确' }, 400);
+    return c.json(notifications.unsubscribe(parsed.data.endpoint));
+  });
+  app.post('/api/notifications/test', async c => {
+    const parsed = notificationTestSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: '测试通道不正确' }, 400);
+    return c.json(await notifications.sendTest(parsed.data.channel));
   });
   app.put('/api/accounts/order', async c => {
     const parsed = accountOrderSchema.safeParse(await readJson(c));

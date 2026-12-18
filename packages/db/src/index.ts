@@ -74,6 +74,20 @@ export class MailStore {
     this.db.insert(schema.webSessions).values({ tokenHash, expiresAt }).run();
   }
   deleteWebSession(tokenHash: string) { this.db.delete(schema.webSessions).where(eq(schema.webSessions.tokenHash, tokenHash)).run(); }
+  pushSubscriptions() { return this.db.select().from(schema.pushSubscriptions).all(); }
+  savePushSubscription(endpoint: string, p256dh: string, auth: string, userAgent = '') {
+    const now = Date.now();
+    this.db.insert(schema.pushSubscriptions)
+      .values({ endpoint, p256dh, auth, userAgent: userAgent.slice(0, 300), createdAt: now, updatedAt: now })
+      .onConflictDoUpdate({
+        target: schema.pushSubscriptions.endpoint,
+        set: { p256dh, auth, userAgent: userAgent.slice(0, 300), updatedAt: now },
+      })
+      .run();
+  }
+  deletePushSubscription(endpoint: string) {
+    return this.db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, endpoint)).run().changes > 0;
+  }
   accounts(): Account[] {
     return this.db.select({ id: schema.accounts.id, name: schema.accounts.name, email: schema.accounts.email,
       lastSync: schema.accounts.lastSync, error: schema.accounts.error,

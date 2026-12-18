@@ -42,7 +42,7 @@ export class MailService {
   readonly agentlyTokens: AgentlyTokenManager;
   readonly agentlyFlow: AgentlyAuthFlow;
 
-  constructor(readonly store: MailStore, private vault: Vault, readonly cache: BodyCache,
+  constructor(readonly store: MailStore, readonly vault: Vault, readonly cache: BodyCache,
     private adapterFactory: (config: AccountConfig, accessToken?: () => Promise<string>, signal?: AbortSignal) => MailAdapter = (config, token, signal) => new ImapAdapter(config, undefined, token, signal), readonly uploads?: UploadStore,
     oauth = new OAuthManager(store, vault), private timeouts = accountWorkTimeouts) {
     this.oauth = oauth;
@@ -509,8 +509,20 @@ export class MailService {
                 const current = this.store.folder(folder.id)!;
                 const newUnread = this.store.applyBatch(current, records);
                 if (folder.role !== 'inbox' || !current.syncComplete || current.uidValidity !== folder.uidValidity) return;
-                const messageIds = newUnread.filter(message => message.uid >= folder.uidNext).map(message => message.id);
-                if (messageIds.length) this.emit({ type: 'new-mail', accountId: id, messageIds });
+                // Agently uses deterministic hash UIDs (non-monotonic), whereas IMAP UIDs strictly increase.
+                const fresh = current.uidValidity.startsWith('agently:')
+                  ? newUnread
+                  : newUnread.filter(message => message.uid >= folder.uidNext);
+                const messageIds = fresh.map(message => message.id);
+                if (messageIds.length) {
+                  const previews = messageIds.slice(0, 5).flatMap(messageId => {
+                    const row = this.store.message(messageId);
+                    if (!row) return [];
+                    const sender = row.from[0]?.name || row.from[0]?.address || '未知发件人';
+                    return [{ id: row.id, sender, subject: row.subject || '（无主题）' }];
+                  });
+                  this.emit({ type: 'new-mail', accountId: id, messageIds, previews });
+                }
               },
               flags: records => { checkCurrent(); this.store.applyFlags(folder.id, records); },
             });

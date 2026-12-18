@@ -255,4 +255,44 @@ describe('HTTP authentication and local data', () => {
     expect(forcedDownload.headers.get('content-type')).toBe('application/octet-stream');
     expect(forcedDownload.headers.get('content-disposition')).toMatch(/^attachment;/);
   });
+
+  it('authenticates and persists notification preferences and Web Push subscriptions', async () => {
+    expect((await request('/settings/notifications')).status).toBe(401);
+    expect((await request('/notifications/push/subscribe', 'POST', {})).status).toBe(401);
+    const cookie = await login();
+
+    const initial = await (await request('/settings/notifications', 'GET', undefined, cookie)).json();
+    expect(initial.vapidPublicKey).toMatch(/^B[A-Za-z0-9_-]{80,}$/);
+    expect(initial.pushSubscriptionCount).toBe(0);
+
+    const updated = await request('/settings/notifications', 'PUT', {
+      desktopEnabled: true,
+      webPushEnabled: true,
+      showDetails: false,
+      useGlobalProxy: false,
+    }, cookie);
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ desktopEnabled: true, showDetails: false, useGlobalProxy: false });
+
+    // Reject invalid non-HTTPS endpoint or malformed keys.
+    expect((await request('/notifications/push/subscribe', 'POST', {
+      endpoint: 'http://insecure.example/push',
+      keys: { p256dh: 'x'.repeat(32), auth: 'y'.repeat(16) },
+    }, cookie)).status).toBe(400);
+
+    const p256dh = Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 7)]).toString('base64url');
+    const auth = Buffer.alloc(16, 9).toString('base64url');
+    const subRes = await request('/notifications/push/subscribe', 'POST', {
+      endpoint: 'https://push.example.com/sub/1',
+      keys: { p256dh, auth },
+    }, cookie);
+    expect(subRes.status).toBe(201);
+    expect((await subRes.json()).pushSubscriptionCount).toBe(1);
+
+    const unsubRes = await request('/notifications/push/unsubscribe', 'POST', {
+      endpoint: 'https://push.example.com/sub/1',
+    }, cookie);
+    expect(unsubRes.status).toBe(200);
+    expect((await unsubRes.json()).pushSubscriptionCount).toBe(0);
+  });
 });
