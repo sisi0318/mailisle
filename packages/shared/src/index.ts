@@ -241,6 +241,18 @@ export type NewMailPreview = { id: string; sender: string; subject: string };
 export type NewMailEvent = { type: 'new-mail'; accountId: string; messageIds: string[]; previews?: NewMailPreview[] };
 export type SyncEvent = { type: 'settings' } | NewMailEvent | { type: 'sync' | 'change' | 'draft'; accountId: string; messageId?: string; contentOnly?: boolean; state?: 'running' | 'idle' | 'error'; error?: string };
 
+export const MAX_SESSION_DAYS = 3650;
+export const sessionSettingsSchema = z.object({
+  ttlDays: z.number().int().min(1, '有效天数至少为 1 天').max(MAX_SESSION_DAYS, `有效天数不能超过 ${MAX_SESSION_DAYS} 天`),
+  sliding: z.boolean().default(true),
+});
+export type SessionSettings = z.infer<typeof sessionSettingsSchema>;
+export const defaultSessionSettings: SessionSettings = { ttlDays: 7, sliding: true };
+export type SessionStatus = SessionSettings & {
+  activeCount: number;
+  currentExpiresAt: number | null;
+};
+
 export const notificationSettingsSchema = z.object({
   desktopEnabled: z.boolean().default(false),
   webPushEnabled: z.boolean().default(true),

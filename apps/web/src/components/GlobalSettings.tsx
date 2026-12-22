@@ -1,19 +1,33 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Bell, ChevronRight, Info, KeyRound, Network, RefreshCw } from 'lucide-react';
-import type { GlobalProxySettings, NotificationSettings as NotificationPreferences, NotificationStatus, OAuthClientSettings, OAuthProvider, UpdateSettings } from '@mail/shared';
+import { ArrowLeft, Bell, ChevronRight, Info, KeyRound, Network, RefreshCw, ShieldCheck } from 'lucide-react';
+import { MAX_SESSION_DAYS, type GlobalProxySettings, type NotificationSettings as NotificationPreferences, type NotificationStatus, type OAuthClientSettings, type OAuthProvider, type SessionSettings, type SessionStatus, type UpdateSettings } from '@mail/shared';
 import { api, json } from '../api';
 import { Button, Modal } from './ui';
 import { About, type AboutPage } from './About';
 import { browserNotificationsEnabled, getWebPushEndpoint, notificationPermission, setBrowserNotifications, webPushSupported } from '../notifications';
 
-type Page = 'home' | 'proxy' | 'apps' | 'microsoft' | 'google' | 'updates' | 'notifications' | AboutPage;
-const titles: Record<Page, string> = { home: '设置', proxy: '网络代理', apps: '自定义授权应用', microsoft: 'Microsoft', google: 'Google', updates: '更新设置', notifications: '系统通知', about: '关于', license: '开源许可', components: '上游开源组件', disclaimer: '免责声明' };
+type Page = 'home' | 'session' | 'proxy' | 'apps' | 'microsoft' | 'google' | 'updates' | 'notifications' | AboutPage;
+const titles: Record<Page, string> = { home: '设置', session: '登录与会话', proxy: '网络代理', apps: '自定义授权应用', microsoft: 'Microsoft', google: 'Google', updates: '更新设置', notifications: '系统通知', about: '关于', license: '开源许可', components: '上游开源组件', disclaimer: '免责声明' };
+const SESSION_PRESETS = [7, 30, 90, 365, 3650] as const;
+
+function formatSessionDuration(days: number) {
+  if (days === 3650) return '长期（10 年）';
+  if (days === 365) return '1 年（365 天）';
+  return `${days} 天`;
+}
+
+function formatExpiry(timestamp: number | null) {
+  if (!timestamp) return '未知';
+  return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(timestamp);
+}
+
 export function GlobalSettings({ onClose, onUpdates }: { onClose: () => void; onUpdates: () => void }) {
   const query = useQueryClient();
   const [page, setPage] = useState<Page>('home');
   const heading = useRef<HTMLHeadingElement>(null);
   const [saved, setSaved] = useState<{ page: Page; text: string }>();
+  const sessionStatus = useQuery({ queryKey: ['session-settings'], queryFn: () => api<SessionStatus>('/settings/session') });
   const proxy = useQuery({ queryKey: ['global-proxy'], queryFn: () => api<GlobalProxySettings>('/settings/proxy') });
   const clients = useQuery({ queryKey: ['oauth-clients'], queryFn: () => api<OAuthClientSettings>('/oauth/clients') });
   const updates = useQuery({ queryKey: ['update-settings'], queryFn: () => api<UpdateSettings>('/settings/updates') });
@@ -46,12 +60,14 @@ export function GlobalSettings({ onClose, onUpdates }: { onClose: () => void; on
     </nav>}
     <h3 ref={heading} tabIndex={-1} className={`settings-heading ${page === 'home' ? 'sr-only' : ''}`}>{page === 'home' ? '选择设置类别' : titles[page]}</h3>
     {page === 'home' && <div className="settings-menu">
+      <button onClick={() => navigate('session')}><ShieldCheck size={21} /><span><strong>登录与会话</strong><small>{sessionStatus.data ? `${formatSessionDuration(sessionStatus.data.ttlDays)} · ${sessionStatus.data.sliding ? '自动续期' : '固定到期'}` : '有效时长、自动续期与在线设备'}</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('proxy')}><Network size={21} /><span><strong>网络代理</strong><small>{proxy.data?.configured ? '已设置全局代理' : '未设置'}</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('apps')}><KeyRound size={21} /><span><strong>自定义授权应用</strong><small>Microsoft、Google 授权设置</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('notifications')}><Bell size={21} /><span><strong>系统通知</strong><small>本机桌面弹窗与离线 Web 推送</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('updates')}><RefreshCw size={21} /><span><strong>更新设置</strong><small>检查频率、渠道与代理</small></span><ChevronRight size={17} /></button>
       <button onClick={() => navigate('about')}><Info size={21} /><span><strong>关于</strong><small>项目、开源许可与使用说明</small></span><ChevronRight size={17} /></button>
     </div>}
+    {page === 'session' && <SessionSettingsPanel />}
     {(page === 'about' || aboutChild) && <About page={page as AboutPage} onNavigate={navigate} onUpdates={onUpdates} />}
     {page === 'notifications' && <NotificationSettings />}
     {page === 'apps' && <><p className="settings-intro">设置默认授权应用，单个邮箱也可独立配置。</p><div className="settings-menu">
@@ -223,6 +239,172 @@ function NotificationSettings() {
         </Button>
         <Button type="button" disabled={busy || data.pushSubscriptionCount === 0} onClick={() => sendTest.mutate('webpush')}>
           {sendTest.isPending && sendTest.variables === 'webpush' ? '正在推送…' : '发送测试推送'}
+        </Button>
+      </div>
+    </fieldset>
+
+    {error && <p className="error" role="alert">{error}</p>}
+    {message && <p className="settings-saved" role="status">{message}</p>}
+  </div>;
+}
+
+function parseCustomDays(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_SESSION_DAYS ? parsed : null;
+}
+
+function SessionSettingsPanel() {
+  const query = useQueryClient();
+  const status = useQuery({ queryKey: ['session-settings'], queryFn: () => api<SessionStatus>('/settings/session') });
+  const customInputRef = useRef<HTMLInputElement>(null);
+  const [mode, setMode] = useState<string>();
+  const [customDays, setCustomDays] = useState<string>();
+  const [sliding, setSliding] = useState<boolean>();
+  const [daysError, setDaysError] = useState('');
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  const data = status.data;
+  const isPreset = (days: number) => (SESSION_PRESETS as readonly number[]).includes(days);
+  const currentMode = mode ?? (data ? (isPreset(data.ttlDays) ? String(data.ttlDays) : 'custom') : '7');
+  const currentCustomDays = customDays ?? (data ? String(data.ttlDays) : '30');
+  const currentSliding = sliding ?? data?.sliding ?? true;
+  const effectiveDays = currentMode === 'custom' ? parseCustomDays(currentCustomDays) : Number(currentMode);
+
+  const save = useMutation({
+    mutationFn: (next: SessionSettings) => api<SessionStatus>('/settings/session', json('PUT', next)),
+    onSuccess: updated => {
+      query.setQueryData(['session-settings'], updated);
+      void query.invalidateQueries({ queryKey: ['session'] });
+      setMode(undefined);
+      setCustomDays(undefined);
+      setSliding(undefined);
+      setDaysError('');
+      setError('');
+      setMessage('会话设置已保存，当前登录凭证已按新时长刷新。');
+    },
+    onError: err => { setMessage(''); setError((err as Error).message); },
+  });
+
+  const refreshNow = useMutation({
+    mutationFn: () => api<SessionStatus>('/sessions/refresh', json('POST', {})),
+    onSuccess: updated => {
+      query.setQueryData(['session-settings'], updated);
+      void query.invalidateQueries({ queryKey: ['session'] });
+      setError('');
+      setMessage(`已立即刷新当前登录凭证，新的到期时间：${formatExpiry(updated.currentExpiresAt)}。`);
+    },
+    onError: err => { setMessage(''); setError((err as Error).message); },
+  });
+
+  const revokeOthers = useMutation({
+    mutationFn: () => api<{ revoked: number; status: SessionStatus }>('/sessions/revoke-others', json('POST', {})),
+    onSuccess: result => {
+      query.setQueryData(['session-settings'], result.status);
+      setError('');
+      setMessage(result.revoked > 0 ? `已下线 ${result.revoked} 个其他设备会话。` : '当前没有其他在线设备。');
+    },
+    onError: err => { setMessage(''); setError((err as Error).message); },
+  });
+
+  if (status.isPending) return <p role="status">正在读取会话设置…</p>;
+  if (status.error || !data) return <p className="error" role="alert">{status.error?.message ?? '无法读取会话设置'}</p>;
+
+  const busy = save.isPending || refreshNow.isPending || revokeOthers.isPending;
+
+  function validateCustomField(raw: string) {
+    if (parseCustomDays(raw) === null) {
+      setDaysError(`请输入 1 到 ${MAX_SESSION_DAYS} 之间的整数天数。`);
+      return false;
+    }
+    setDaysError('');
+    return true;
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError('');
+    setMessage('');
+    if (currentMode === 'custom') {
+      if (!validateCustomField(currentCustomDays)) {
+        customInputRef.current?.focus();
+        return;
+      }
+    }
+    const ttlDays = currentMode === 'custom' ? parseCustomDays(currentCustomDays)! : Number(currentMode);
+    save.mutate({ ttlDays, sliding: currentSliding });
+  }
+
+  return <div className="settings-form">
+    <p className="settings-intro">自定义网页登录凭证的有效时长与自动续期策略。也可在 .env 中通过 MAIL_SESSION_DAYS 设置初始默认天数。</p>
+    <form className="settings-form" onSubmit={handleSubmit} noValidate>
+      <fieldset className="form-fields" disabled={busy}>
+        <legend>登录有效期与续期</legend>
+        <div className="field-group">
+          <label htmlFor="session-duration">登录有效时长</label>
+          <select id="session-duration" name="durationPreset" value={currentMode} onChange={event => {
+            const next = event.target.value;
+            setMode(next);
+            setDaysError('');
+            if (next === 'custom' && customDays === undefined) setCustomDays(String(data.ttlDays));
+          }}>
+            <option value="7">7 天（默认）</option>
+            <option value="30">30 天</option>
+            <option value="90">90 天</option>
+            <option value="365">1 年（365 天）</option>
+            <option value="3650">长期（10 年）</option>
+            <option value="custom">自定义天数</option>
+          </select>
+        </div>
+
+        {currentMode === 'custom' && <div className="field-group">
+          <label htmlFor="session-custom-days">自定义有效天数</label>
+          <input
+            ref={customInputRef}
+            id="session-custom-days"
+            name="ttlDays"
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            enterKeyHint="done"
+            value={currentCustomDays}
+            aria-invalid={daysError ? 'true' : undefined}
+            aria-describedby={daysError ? 'session-days-error session-days-hint' : 'session-days-hint'}
+            onChange={event => { setCustomDays(event.target.value); if (daysError) setDaysError(''); }}
+            onBlur={event => { validateCustomField(event.target.value); }}
+            placeholder="例如 180"
+          />
+          <p id="session-days-hint" className="hint">可填写 1–{MAX_SESSION_DAYS} 天。</p>
+          {daysError && <p id="session-days-error" className="error" role="alert">{daysError}</p>}
+        </div>}
+
+        <label className="settings-switch">
+          <span><strong>滑动即时续期</strong><small>活跃使用时自动顺延到期时间并刷新浏览器 Cookie，只要常用即不会掉登录</small></span>
+          <input type="checkbox" name="sliding" switch="" role="switch" checked={currentSliding} onChange={event => setSliding(event.target.checked)} />
+        </label>
+
+        {effectiveDays !== null && effectiveDays > 400 && !currentSliding && (
+          <p className="hint">提示：主流浏览器限制单次 Cookie 最长保留 400 天；超过 400 天建议开启「滑动即时续期」，以便活跃时持续刷新浏览器凭证。</p>
+        )}
+
+        <div className="form-footer">
+          <Button type="submit" variant="primary" disabled={save.isPending}>{save.isPending ? '正在保存…' : '保存会话设置'}</Button>
+        </div>
+      </fieldset>
+    </form>
+
+    <fieldset className="form-fields" disabled={busy}>
+      <legend>当前登录与在线设备</legend>
+      <p className="hint">当前凭证到期时间：<strong>{formatExpiry(data.currentExpiresAt)}</strong></p>
+      <p className="hint">当前活跃登录会话：<strong>{data.activeCount}</strong> 个（包含本浏览器）</p>
+      <div className="button-row">
+        <Button type="button" disabled={busy} onClick={() => refreshNow.mutate()}>
+          {refreshNow.isPending ? '正在刷新…' : '立即刷新当前凭证'}
+        </Button>
+        <Button type="button" variant="danger" disabled={busy || data.activeCount <= 1} onClick={() => revokeOthers.mutate()}>
+          {revokeOthers.isPending ? '正在处理…' : '下线其他设备'}
         </Button>
       </div>
     </fieldset>

@@ -49,6 +49,7 @@ async function main() {
     onChange: () => service.events.emit('update', { type: 'settings' }),
   });
   const app = createApp({ service, passwordHash: store.getSetting('password-hash')!, port: config.port,
+    sessionDefaults: config.sessionDays ? { ttlDays: config.sessionDays } : undefined,
     updates, updateManager, notifications,
     dev: config.dev, publicUrl: config.publicUrl, https: !!config.tls,
     // The working directory first, as before and as in the Docker image; next to the server build when started from elsewhere.

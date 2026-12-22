@@ -69,11 +69,23 @@ export class MailStore {
     this.db.insert(schema.settings).values({ key, value }).onConflictDoUpdate({ target: schema.settings.key, set: { value } }).run();
   }
   webSession(tokenHash: string) { return this.db.select().from(schema.webSessions).where(eq(schema.webSessions.tokenHash, tokenHash)).get(); }
-  addWebSession(tokenHash: string, expiresAt: number) {
-    this.db.delete(schema.webSessions).where(lt(schema.webSessions.expiresAt, Date.now())).run();
+  addWebSession(tokenHash: string, expiresAt: number, now = Date.now()) {
+    this.db.delete(schema.webSessions).where(lt(schema.webSessions.expiresAt, now)).run();
     this.db.insert(schema.webSessions).values({ tokenHash, expiresAt }).run();
   }
+  updateWebSessionExpiry(tokenHash: string, expiresAt: number) {
+    return this.db.update(schema.webSessions).set({ expiresAt }).where(eq(schema.webSessions.tokenHash, tokenHash)).run().changes > 0;
+  }
   deleteWebSession(tokenHash: string) { this.db.delete(schema.webSessions).where(eq(schema.webSessions.tokenHash, tokenHash)).run(); }
+  deleteOtherWebSessions(keepTokenHash: string, now = Date.now()) {
+    return this.sqlite.transaction(() => {
+      this.sqlite.prepare('DELETE FROM web_sessions WHERE expires_at <= ?').run(now);
+      return this.sqlite.prepare('DELETE FROM web_sessions WHERE token_hash <> ?').run(keepTokenHash).changes;
+    })();
+  }
+  activeWebSessionCount(now = Date.now()) {
+    return (this.sqlite.prepare('SELECT count(*) AS n FROM web_sessions WHERE expires_at > ?').get(now) as { n: number }).n;
+  }
   pushSubscriptions() { return this.db.select().from(schema.pushSubscriptions).all(); }
   savePushSubscription(endpoint: string, p256dh: string, auth: string, userAgent = '') {
     const now = Date.now();

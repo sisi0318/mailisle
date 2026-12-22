@@ -27,3 +27,11 @@ it('treats a loopback bind behind a public address as remote access', () => {
   expect(readConfig({ ...proxied, MAIL_PUBLIC_URL: 'http://localhost:3000' }, []).host).toBe('127.0.0.1');
   expect(readConfig({ MAIL_MASTER_PASSWORD: password, MAIL_DATA_DIR: ' ' }, []).dataDir).toMatch(/\.data$/);
 });
+it('validates optional MAIL_SESSION_DAYS', () => {
+  expect(readConfig({ MAIL_MASTER_PASSWORD: password }, []).sessionDays).toBeUndefined();
+  expect(readConfig({ MAIL_MASTER_PASSWORD: password, MAIL_SESSION_DAYS: '30' }, []).sessionDays).toBe(30);
+  expect(readConfig({ MAIL_MASTER_PASSWORD: password, MAIL_SESSION_DAYS: '3650' }, []).sessionDays).toBe(3650);
+  for (const bad of ['0', '-5', '3651', '1.5', 'forever']) {
+    expect(() => readConfig({ MAIL_MASTER_PASSWORD: password, MAIL_SESSION_DAYS: bad }, [])).toThrow('MAIL_SESSION_DAYS');
+  }
+});

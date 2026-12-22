@@ -11,18 +11,19 @@ import { bodyLimit } from 'hono/body-limit';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { accountSchema, accountUpdateSchema, composeSchema, discoverySchema, draftSchema, flagsSchema, INLINE_IMAGE_MIME, listSchema, loginSchema, MAX_ATTACHMENT_BYTES, messageBatchSchema, moveSchema, RAW_PREVIEW_BYTES, sendSchema, type RawMessage, type SyncEvent } from '@mail/shared';
 import { discoverAccount, errorStatus, publicError, UserError, verifyPassword, type MailService } from '@mail/core';
-import { accountOrderSchema, agentlyCompleteSchema, agentlyStartSchema, createFolderSchema, globalProxySchema, notificationSettingsSchema, notificationTestSchema, pushSubscriptionSchema, pushUnsubscribeSchema, updateSettingsSchema, oauthStartSchema, oauthProviderSchema, oauthClientUpdateSchema, oauthCallbackSchema } from '@mail/shared';
+import { accountOrderSchema, agentlyCompleteSchema, agentlyStartSchema, createFolderSchema, globalProxySchema, notificationSettingsSchema, notificationTestSchema, pushSubscriptionSchema, pushUnsubscribeSchema, sessionSettingsSchema, type SessionSettings, updateSettingsSchema, oauthStartSchema, oauthProviderSchema, oauthClientUpdateSchema, oauthCallbackSchema } from '@mail/shared';
 import { createAccessPolicy } from './access';
-import { SESSION_SECONDS, WebSessions } from './sessions';
+import { WebSessions } from './sessions';
 import { clientKey, LoginLimiter } from './login-limit';
 import { UpdateChecker, UpdateManager } from './updates';
 import { NotificationManager } from './notifications';
 
 const PUBLIC_PATHS = ['/api/session', '/api/login'];
 
-type Options = { service: MailService; passwordHash: string; port: number; webRoot?: string; docsRoot?: string; dev?: boolean; publicUrl?: string; https?: boolean; updates?: UpdateChecker; updateManager?: UpdateManager; notifications?: NotificationManager };
+type Options = { service: MailService; passwordHash: string; port: number; webRoot?: string; docsRoot?: string; dev?: boolean; publicUrl?: string; https?: boolean; sessionDefaults?: Partial<SessionSettings>; sessions?: WebSessions; updates?: UpdateChecker; updateManager?: UpdateManager; notifications?: NotificationManager };
 
-export function createApp({ service, passwordHash, port, webRoot, docsRoot = resolve('docs'), dev = false, publicUrl, https = false,
+export function createApp({ service, passwordHash, port, webRoot, docsRoot = resolve('docs'), dev = false, publicUrl, https = false, sessionDefaults,
+  sessions = new WebSessions(service.store, sessionDefaults),
   updates = new UpdateChecker(undefined, undefined, () => service.oauth.proxies.globalUrl()),
   updateManager = new UpdateManager(service.store, updates, () => service.events.emit('update', { type: 'settings' } satisfies SyncEvent)),
   notifications = new NotificationManager({
@@ -34,11 +35,12 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
     onChange: () => service.events.emit('update', { type: 'settings' } satisfies SyncEvent),
   }) }: Options) {
   const app = new Hono<{ Variables: { secureCookie: boolean } }>();
-  const sessions = new WebSessions(service.store);
   const sessionEvents = new EventEmitter();
   const access = createAccessPolicy({ port, publicUrl, https, dev });
   const logins = new LoginLimiter();
   const authenticated = (token: string | undefined) => sessions.authenticated(token);
+  const issueSessionCookie = (c: Context, token: string, maxAge: number) =>
+    setCookie(c, 'mail_session', token, { httpOnly: true, sameSite: 'Strict', secure: c.get('secureCookie'), path: '/', maxAge });
 
   app.use('*', async (c, next) => {
     const expectedOrigin = access.originForHost(c.req.header('host') ?? new URL(c.req.url).host);
@@ -60,7 +62,10 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
   app.use('/api/*', async (c, next) => {
     c.header('Cache-Control', 'no-store');
     if (PUBLIC_PATHS.includes(c.req.path)) return next();
-    if (!authenticated(getCookie(c, 'mail_session'))) return c.json({ error: '请先登录' }, 401);
+    const token = getCookie(c, 'mail_session');
+    const verified = sessions.verify(token);
+    if (!verified.ok) return c.json({ error: '请先登录' }, 401);
+    if (verified.renewed && token) issueSessionCookie(c, token, verified.cookieMaxAge);
     await next();
   });
   // The limit buffers a chunked body before it can measure it, so it runs after the login check and
@@ -69,7 +74,14 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
   const publicBody = bodyLimit({ maxSize: 16 * 1024, onError: tooLarge });
   const privateBody = bodyLimit({ maxSize: MAX_ATTACHMENT_BYTES + 2 * 1024 * 1024, onError: tooLarge });
   app.use('/api/*', (c, next) => (PUBLIC_PATHS.includes(c.req.path) ? publicBody : privateBody)(c, next));
-  app.get('/api/session', c => c.json({ authenticated: authenticated(getCookie(c, 'mail_session')) }));
+  app.get('/api/session', c => {
+    const token = getCookie(c, 'mail_session');
+    const verified = sessions.verify(token);
+    if (!verified.ok) return c.json({ authenticated: false });
+    if (verified.renewed && token) issueSessionCookie(c, token, verified.cookieMaxAge);
+    const { ttlDays, sliding } = sessions.settings();
+    return c.json({ authenticated: true, ttlDays, sliding, expiresAt: verified.expiresAt });
+  });
   app.post('/api/login', async c => {
     // Counted before the body is read, so malformed requests use up attempts as well.
     const client = remoteClient(c);
@@ -78,8 +90,8 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
     if (!parsed.success) return c.json({ error: parsed.error.issues[0].message }, 400);
     if (!await verifyPassword(parsed.data.password, passwordHash)) return c.json({ error: '密码不正确' }, 401);
     logins.reset(client);
-    const token = sessions.create();
-    setCookie(c, 'mail_session', token, { httpOnly: true, sameSite: 'Strict', secure: c.get('secureCookie'), path: '/', maxAge: SESSION_SECONDS });
+    const { token, cookieMaxAge } = sessions.create();
+    issueSessionCookie(c, token, cookieMaxAge);
     return c.json({ authenticated: true });
   });
   app.post('/api/logout', c => {
@@ -90,6 +102,30 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
     sessionEvents.emit('logout', token);
     deleteCookie(c, 'mail_session', { path: '/', secure: c.get('secureCookie'), httpOnly: true, sameSite: 'Strict' });
     return c.json({ ok: true });
+  });
+  app.get('/api/settings/session', c => c.json(sessions.status(getCookie(c, 'mail_session'))));
+  app.put('/api/settings/session', async c => {
+    const parsed = sessionSettingsSchema.safeParse(await readJson(c));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0].message }, 400);
+    const token = getCookie(c, 'mail_session');
+    const { status, cookieMaxAge } = sessions.saveSettings(parsed.data, token);
+    if (token && cookieMaxAge !== undefined) issueSessionCookie(c, token, cookieMaxAge);
+    service.events.emit('update', { type: 'settings' } satisfies SyncEvent);
+    return c.json(status);
+  });
+  app.post('/api/sessions/refresh', c => {
+    const token = getCookie(c, 'mail_session');
+    const refreshed = sessions.renewNow(token);
+    if (!refreshed || !token) return c.json({ error: '请先登录' }, 401);
+    issueSessionCookie(c, token, refreshed.cookieMaxAge);
+    return c.json(sessions.status(token));
+  });
+  app.post('/api/sessions/revoke-others', c => {
+    const token = getCookie(c, 'mail_session')!;
+    const revoked = sessions.revokeOthers(token);
+    sessionEvents.emit('revoke-others', token);
+    service.events.emit('update', { type: 'settings' } satisfies SyncEvent);
+    return c.json({ revoked, status: sessions.status(token) });
   });
   app.get('/api/accounts', c => c.json(service.store.accounts()));
   app.get('/api/version', c => c.json(updates.current));
@@ -362,13 +398,21 @@ export function createApp({ service, passwordHash, port, webRoot, docsRoot = res
         void stream.writeSSE({ event: 'update', data: JSON.stringify(event) }).catch(cleanup);
       };
       const logout = (revoked: string) => { if (revoked === token) cleanup(); };
+      const revokeOthers = (keep: string) => { if (keep !== token) cleanup(); };
       const heartbeat = setInterval(() => {
         if (!authenticated(token)) { cleanup(); return; }
         void stream.writeSSE({ event: 'ping', data: '{}' }).catch(cleanup);
       }, 15_000);
-      function cleanup() { clearInterval(heartbeat); service.events.off('update', send); sessionEvents.off('logout', logout); resolve(); }
+      function cleanup() {
+        clearInterval(heartbeat);
+        service.events.off('update', send);
+        sessionEvents.off('logout', logout);
+        sessionEvents.off('revoke-others', revokeOthers);
+        resolve();
+      }
       service.events.on('update', send);
       sessionEvents.on('logout', logout);
+      sessionEvents.on('revoke-others', revokeOthers);
       stream.onAbort(cleanup);
     });
   }));

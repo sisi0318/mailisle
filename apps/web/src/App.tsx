@@ -27,10 +27,13 @@ const CreateFolderDialog = lazy(() => import('./components/MailActions').then(mo
 const DeleteFolderDialog = lazy(() => import('./components/MailActions').then(module => ({ default: module.DeleteFolderDialog })));
 const pageTitle = document.title;
 
+type SessionInfo = { authenticated: boolean; ttlDays?: number; sliding?: boolean; expiresAt?: number };
+
 export default function App() {
   const query = useQueryClient();
-  const session = useQuery({ queryKey: ['session'], queryFn: () => api<{ authenticated: boolean }>('/session'), retry: false });
+  const session = useQuery({ queryKey: ['session'], queryFn: () => api<SessionInfo>('/session'), retry: false });
   const authenticated = session.data?.authenticated === true;
+  const [sessionPolicy, setSessionPolicy] = useState<{ ttlDays: number; sliding: boolean }>();
   // Whether the mailbox has been shown since the last deliberate logout. From then on it stays mounted:
   // when the session runs out, or the service is briefly unreachable, a message being written survives.
   const [opened, setOpened] = useState(false);
@@ -44,7 +47,12 @@ export default function App() {
     }
     return onOpenMailNotification(messageId => setOpenedNotification({ messageId }));
   }, []);
-  useEffect(() => { if (authenticated) setOpened(true); }, [authenticated]);
+  useEffect(() => {
+    if (authenticated) {
+      setOpened(true);
+      if (session.data?.ttlDays) setSessionPolicy({ ttlDays: session.data.ttlDays, sliding: session.data.sliding ?? true });
+    }
+  }, [authenticated, session.data?.ttlDays, session.data?.sliding]);
   useEffect(() => {
     const expire = () => query.setQueryData(['session'], { authenticated: false });
     window.addEventListener('session-expired', expire);
@@ -67,7 +75,7 @@ export default function App() {
   const locked = !authenticated && !leaving;
   return <>
     <Mailbox locked={locked} openedNotification={openedNotification} consumeNotification={consumeNotification} onLogout={() => { void logout(); }} />
-    {locked && <SessionLock onLogin={login} />}
+    {locked && <SessionLock onLogin={login} ttlDays={sessionPolicy?.ttlDays} sliding={sessionPolicy?.sliding} />}
   </>;
 }
 
@@ -218,7 +226,7 @@ function Mailbox({ locked, openedNotification, consumeNotification, onLogout }: 
     const updateMessage = (event: Event) => {
       lastEvent = Date.now();
       const update = JSON.parse((event as MessageEvent<string>).data) as SyncEvent;
-      if (update.type === 'settings') { refresh(['global-proxy', 'oauth-clients', 'update-settings', 'update-status', 'notification-settings']); return; }
+      if (update.type === 'settings') { refresh(['session', 'session-settings', 'global-proxy', 'oauth-clients', 'update-settings', 'update-status', 'notification-settings']); return; }
       if (update.type === 'new-mail') {
         update.messageIds.forEach(id => newMail.add(id));
         update.previews?.forEach(item => newMailPreviews.set(item.id, item));

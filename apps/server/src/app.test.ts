@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { BodyCache, hashPassword, MailService, UploadStore, Vault } from '@mail/core';
 import { MAX_ATTACHMENT_BYTES, RAW_PREVIEW_BYTES } from '@mail/shared';
 import { createApp } from './app';
+import { SLIDING_REFRESH_INTERVAL_MS, WebSessions } from './sessions';
 import { UpdateChecker } from './updates';
 import { accountConfig, database, record, seedAccount } from '../../../tests/fixtures';
 
@@ -294,5 +295,54 @@ describe('HTTP authentication and local data', () => {
     }, cookie);
     expect(unsubRes.status).toBe(200);
     expect((await unsubRes.json()).pushSubscriptionCount).toBe(0);
+  });
+
+  it('supports custom session duration, sliding renewal, instant refresh, and revoking other devices', async () => {
+    let now = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const sessions = new WebSessions(store, { ttlDays: 7, sliding: true }, () => now);
+    app = createApp({ service, passwordHash: await hashPassword('test-login-password'), port: 3000, sessions });
+
+    // Unauthenticated callers must not learn session policy or hit management endpoints.
+    expect(await (await request('/session')).json()).toEqual({ authenticated: false });
+    expect((await request('/settings/session')).status).toBe(401);
+    expect((await request('/sessions/refresh', 'POST', {})).status).toBe(401);
+    expect((await request('/sessions/revoke-others', 'POST', {})).status).toBe(401);
+
+    const cookie1 = await login();
+    const cookie2 = await login();
+
+    const sessionInfo = await (await request('/session', 'GET', undefined, cookie1)).json();
+    expect(sessionInfo).toMatchObject({ authenticated: true, ttlDays: 7, sliding: true });
+
+    // Validation bounds on PUT /api/settings/session
+    expect((await request('/settings/session', 'PUT', { ttlDays: 0, sliding: true }, cookie1)).status).toBe(400);
+    expect((await request('/settings/session', 'PUT', { ttlDays: 3651, sliding: true }, cookie1)).status).toBe(400);
+
+    // Updating TTL immediately re-issues cookie with new Max-Age.
+    const savedRes = await request('/settings/session', 'PUT', { ttlDays: 90, sliding: true }, cookie1);
+    expect(savedRes.status).toBe(200);
+    expect(savedRes.headers.get('set-cookie')).toContain(`Max-Age=${90 * 86_400}`);
+    const saved = await savedRes.json();
+    expect(saved).toMatchObject({ ttlDays: 90, sliding: true, activeCount: 2 });
+
+    // Sliding renewal re-issues Set-Cookie once threshold elapses.
+    now += SLIDING_REFRESH_INTERVAL_MS + 1000;
+    const slidingRes = await request('/accounts', 'GET', undefined, cookie1);
+    expect(slidingRes.status).toBe(200);
+    expect(slidingRes.headers.get('set-cookie')).toContain(`Max-Age=${90 * 86_400}`);
+
+    // Manual instant refresh works immediately regardless of threshold.
+    now += 5000;
+    const refreshRes = await request('/sessions/refresh', 'POST', {}, cookie1);
+    expect(refreshRes.status).toBe(200);
+    expect(refreshRes.headers.get('set-cookie')).toContain(`Max-Age=${90 * 86_400}`);
+    expect((await refreshRes.json()).currentExpiresAt).toBe(now + 90 * 86_400 * 1000);
+
+    // Revoking other devices invalidates cookie2 while preserving cookie1.
+    const revokeRes = await request('/sessions/revoke-others', 'POST', {}, cookie1);
+    expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toMatchObject({ revoked: 1, status: { activeCount: 1 } });
+    expect((await request('/accounts', 'GET', undefined, cookie1)).status).toBe(200);
+    expect((await request('/accounts', 'GET', undefined, cookie2)).status).toBe(401);
   });
 });

@@ -32,14 +32,17 @@ export function Login({ onLogin }: { onLogin: () => void }) {
  * being written is still there after logging in again. It is a dialog so that it also sits above, and
  * takes focus from, a composer that is open at that moment.
  */
-export function SessionLock({ onLogin }: { onLogin: () => void }) {
+export function SessionLock({ onLogin, ttlDays, sliding }: { onLogin: () => void; ttlDays?: number; sliding?: boolean }) {
+  const hint = ttlDays
+    ? (sliding ? `登录状态在 ${ttlDays} 天无活动后到期。` : `登录状态在 ${ttlDays} 天后到期。`)
+    : '登录后可在「设置 → 登录与会话」中自定义有效时长。';
   return <Dialog.Root open>
     <Dialog.Portal>
       <Dialog.Overlay className="session-lock-overlay" />
       <Dialog.Content className="session-lock" aria-describedby={undefined} onEscapeKeyDown={event => event.preventDefault()}
         onPointerDownOutside={event => event.preventDefault()} onInteractOutside={event => event.preventDefault()}>
         <Dialog.Title className="sr-only">重新登录</Dialog.Title>
-        <LoginForm passwordId="session-lock-password" title="登录已过期" lead="重新登录后回到刚才的位置，正在写的邮件还在。" hint="登录状态在 7 天后到期。" onLogin={onLogin} />
+        <LoginForm passwordId="session-lock-password" title="登录已过期" lead="重新登录后回到刚才的位置，正在写的邮件还在。" hint={hint} onLogin={onLogin} />
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>;

@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
+import { MAX_SESSION_DAYS } from '@mail/shared';
 
 export const EXAMPLE_PASSWORD = 'replace-with-a-long-secret';
 const loopback = ['localhost', '127.0.0.1', '::1'];
@@ -13,11 +14,20 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, args = process.
   const password = validateMasterPassword(env.MAIL_MASTER_PASSWORD, localOnly);
   const port = Number(env.MAIL_PORT ?? 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('MAIL_PORT 必须为 1–65535 的整数');
+  const sessionDays = readSessionDays(env.MAIL_SESSION_DAYS);
   const cert = env.MAIL_TLS_CERT?.trim(); const key = env.MAIL_TLS_KEY?.trim();
   if (!!cert !== !!key) throw new Error('MAIL_TLS_CERT 和 MAIL_TLS_KEY 必须同时设置');
   // An empty MAIL_DATA_DIR= would otherwise resolve to the working directory itself.
-  return { password, host, port, publicUrl, tls: cert && key ? { cert: resolve(cert), key: resolve(key) } : undefined,
+  return { password, host, port, publicUrl, sessionDays, tls: cert && key ? { cert: resolve(cert), key: resolve(key) } : undefined,
     dataDir: resolve(env.MAIL_DATA_DIR?.trim() || '.data'), dev: args.includes('--dev') };
+}
+
+function readSessionDays(value?: string) {
+  if (!value?.trim()) return undefined;
+  const days = Number(value.trim());
+  if (!Number.isInteger(days) || days < 1 || days > MAX_SESSION_DAYS)
+    throw new Error(`MAIL_SESSION_DAYS 必须为 1–${MAX_SESSION_DAYS} 的整数`);
+  return days;
 }
 
 export function validateMasterPassword(password?: string, allowLocalExample = false) {
